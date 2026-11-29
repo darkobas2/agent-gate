@@ -91,6 +91,9 @@ enum Cmd {
         /// [experimental] Verify against an Ed25519-signed Slab policy feed (`<64-hex-owner>/<topic>`)
         #[arg(long)]
         policy_feed: Option<String>,
+        /// [experimental] Minimum acceptable feed sequence number (rollback protection)
+        #[arg(long)]
+        min_seq: Option<u64>,
         /// [experimental] Upload a signed boot attestation to Slab after checking (needs --wallet)
         #[arg(long)]
         record: bool,
@@ -115,6 +118,9 @@ enum Cmd {
         /// [experimental] Verify against an Ed25519-signed Slab policy feed (`<64-hex-owner>/<topic>`)
         #[arg(long)]
         policy_feed: Option<String>,
+        /// [experimental] Minimum acceptable feed sequence number (rollback protection)
+        #[arg(long)]
+        min_seq: Option<u64>,
         /// [experimental] Upload a boot attestation to Slab before launching
         #[arg(long)]
         record: bool,
@@ -187,6 +193,7 @@ fn run_check(
     allowed_signers: Option<&PathBuf>,
     principal: Option<&str>,
     policy_feed: Option<&str>,
+    min_seq: Option<u64>,
     record: bool,
     wallet: Option<&PathBuf>,
     slab_cfg: &SlabConfig,
@@ -198,9 +205,12 @@ fn run_check(
 
     if let Some(feed) = policy_feed {
         println!("\n[experimental] Checking against Slab policy feed: {feed}");
-        let (uri, policy) = fetch_policy_feed(slab_cfg, feed)?;
-        println!("  fetched policy: {uri}");
-        let violations = check_against_policy(&report, &policy);
+        let feed_state = store_path
+            .parent()
+            .map(|p| p.join("feed-seq.json"));
+        let fetched = fetch_policy_feed(slab_cfg, feed, min_seq, feed_state.as_deref())?;
+        println!("  fetched policy seq={} uri={}", fetched.seq, fetched.uri);
+        let violations = check_against_policy(&report, &fetched.policy);
         if violations.is_empty() {
             println!("  policy check: PASS");
         } else {
@@ -351,6 +361,7 @@ fn real_main() -> Result<ExitCode> {
             allowed_signers,
             principal,
             policy_feed,
+            min_seq,
             record,
             wallet,
         } => {
@@ -361,6 +372,7 @@ fn real_main() -> Result<ExitCode> {
                 allowed_signers.as_ref(),
                 principal.as_deref(),
                 policy_feed.as_deref(),
+                min_seq,
                 record,
                 wallet.as_ref(),
                 &slab_cfg,
@@ -377,6 +389,7 @@ fn real_main() -> Result<ExitCode> {
             allowed_signers,
             principal,
             policy_feed,
+            min_seq,
             record,
             wallet,
             command,
@@ -388,6 +401,7 @@ fn real_main() -> Result<ExitCode> {
                 allowed_signers.as_ref(),
                 principal.as_deref(),
                 policy_feed.as_deref(),
+                min_seq,
                 record,
                 wallet.as_ref(),
                 &slab_cfg,
