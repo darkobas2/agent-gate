@@ -6,7 +6,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-gate check --verify gpg ."
+            "command": "agent-gate hook claude --verify gpg"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-gate hook claude --verify gpg"
           }
         ]
       }

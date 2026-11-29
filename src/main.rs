@@ -5,11 +5,13 @@ mod store;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
 
 use crate::install::{Harness, install_harness};
 use crate::scanner::{ScanReport, scan_repo};
@@ -100,6 +102,9 @@ enum Cmd {
         /// [experimental] Slab wallet or budget.json file for `--record`
         #[arg(long)]
         wallet: Option<PathBuf>,
+        /// Suppress output when verification passes (failures still print diagnostics)
+        #[arg(long, short = 'q')]
+        quiet: bool,
     },
     /// Run `check` first and execute `<command>` only if verification passes
     Run {
@@ -127,9 +132,33 @@ enum Cmd {
         /// [experimental] Slab wallet or budget.json file for `--record`
         #[arg(long)]
         wallet: Option<PathBuf>,
+        /// Suppress check output when verification passes
+        #[arg(long, short = 'q')]
+        quiet: bool,
         /// Command to run after verification passes (after `--`)
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Run as a lifecycle hook (reads harness JSON from stdin; blocks on config tamper)
+    Hook {
+        /// Target AI coding harness protocol
+        #[arg(value_enum)]
+        harness: HookHarness,
+        /// Local signature verification mode (default: gpg)
+        #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
+        verify: SignMode,
+        /// SSH allowed_signers file for `--verify ssh`
+        #[arg(long)]
+        allowed_signers: Option<PathBuf>,
+        /// SSH principal name for `--verify ssh`
+        #[arg(long)]
+        principal: Option<String>,
+        /// [experimental] Verify against an Ed25519-signed Slab policy feed (`<64-hex-owner>/<topic>`)
+        #[arg(long)]
+        policy_feed: Option<String>,
+        /// [experimental] Minimum acceptable feed sequence number (rollback protection)
+        #[arg(long)]
+        min_seq: Option<u64>,
     },
     /// Install user-level plugin/hook for Claude Code, Antigravity (agy), or OpenCode
     Install {
@@ -169,6 +198,14 @@ enum SlabCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum HookHarness {
+    /// Claude Code lifecycle hook (stdin JSON with cwd; exit code 2 blocks on failure)
+    Claude,
+    /// Antigravity lifecycle hook (stdin JSON with cwd/workspacePaths & hookEventName; stdout JSON decision)
+    Agy,
+}
+
 fn print_scan(report: &ScanReport) {
     println!("Repo: {}", report.repo_root);
     println!("Agent config files ({}):", report.files.len());
@@ -196,28 +233,44 @@ struct CheckOpts<'a> {
     min_seq: Option<u64>,
     record: bool,
     wallet: Option<&'a Path>,
+    quiet: bool,
     slab_cfg: &'a SlabConfig,
 }
 
-fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
-    let report = scan_repo(opts.path)?;
-    print_scan(&report);
+struct CheckOutcome {
+    report: ScanReport,
+    ok: bool,
+    header_lines: Vec<String>,
+    summary: String,
+    details: Vec<String>,
+}
 
-    let mut ok = true;
+fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
+    let report = scan_repo(opts.path)?;
+    let mut header_lines = Vec::new();
+    let mut details = Vec::new();
+    let ok;
+    let summary;
 
     if let Some(feed) = opts.policy_feed {
-        println!("\n[experimental] Checking against Slab policy feed: {feed}");
+        header_lines.push(format!(
+            "\n[experimental] Checking against Slab policy feed: {feed}"
+        ));
         let feed_state = opts.store_path.parent().map(|p| p.join("feed-seq.json"));
         let fetched = fetch_policy_feed(opts.slab_cfg, feed, opts.min_seq, feed_state.as_deref())?;
-        println!("  fetched policy seq={} uri={}", fetched.seq, fetched.uri);
+        header_lines.push(format!(
+            "  fetched policy seq={} uri={}",
+            fetched.seq, fetched.uri
+        ));
         let violations = check_against_policy(&report, &fetched.policy);
         if violations.is_empty() {
-            println!("  policy check: PASS");
+            ok = true;
+            summary = "  policy check: PASS".to_string();
         } else {
             ok = false;
-            println!("  policy check: FAIL ({} violation(s))", violations.len());
+            summary = format!("  policy check: FAIL ({} violation(s))", violations.len());
             for v in violations {
-                println!("    - {v}");
+                details.push(format!("    - {v}"));
             }
         }
     } else {
@@ -226,35 +279,38 @@ fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
             opts.verify,
             opts.allowed_signers,
             opts.principal,
+            opts.quiet,
         )?;
         match store.repos.get(&report.repo_root) {
             None => {
                 ok = false;
-                println!(
-                    "\nLocal approval: FAIL (repo not approved in {}; run `agent-gate approve`)",
+                summary = format!(
+                    "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
+                    report.repo_root,
                     opts.store_path.display()
                 );
             }
             Some(approved) => {
                 let diff = diff_against_approval(&report, approved);
                 if diff.is_clean() {
-                    println!(
-                        "\nLocal approval ({}): PASS ({} files verified)",
+                    ok = true;
+                    summary = format!(
+                        "Local approval ({}): PASS ({} files verified)",
                         opts.verify,
                         report.files.len()
                     );
                 } else {
                     ok = false;
-                    println!(
-                        "\nLocal approval ({}): FAIL ({} change(s) detected)",
+                    summary = format!(
+                        "Local approval ({}): FAIL ({} change(s) detected)",
                         opts.verify,
                         diff.changes.len()
                     );
                     for c in &diff.changes {
                         match c {
-                            FileChange::Added(p) => println!("  + NEW      {p}"),
-                            FileChange::Modified(p) => println!("  ~ MODIFIED {p}"),
-                            FileChange::Removed(p) => println!("  - REMOVED  {p}"),
+                            FileChange::Added(p) => details.push(format!("  + NEW      {p}")),
+                            FileChange::Modified(p) => details.push(format!("  ~ MODIFIED {p}")),
+                            FileChange::Removed(p) => details.push(format!("  - REMOVED  {p}")),
                         }
                     }
                 }
@@ -262,17 +318,139 @@ fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
         }
     }
 
+    Ok(CheckOutcome {
+        report,
+        ok,
+        header_lines,
+        summary,
+        details,
+    })
+}
+
+fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
+    let outcome = evaluate_check(opts)?;
+
+    if !opts.quiet || !outcome.ok {
+        print_scan(&outcome.report);
+        for line in &outcome.header_lines {
+            println!("{line}");
+        }
+        if opts.policy_feed.is_none() {
+            println!();
+        }
+        println!("{}", outcome.summary);
+        for d in &outcome.details {
+            println!("{d}");
+        }
+    }
+
     if opts.record {
         let w = opts
             .wallet
             .context("--wallet <wallet|budget.json> is required with --record")?;
-        let verdict = if ok { "pass" } else { "fail" };
-        println!("\n[experimental] Recording immutable boot attestation to Slab...");
-        let uri = record_boot_attestation(opts.slab_cfg, w, &report, opts.policy_feed, verdict)?;
-        println!("  attestation: {uri}");
+        let verdict = if outcome.ok { "pass" } else { "fail" };
+        if !opts.quiet {
+            println!("\n[experimental] Recording immutable boot attestation to Slab...");
+        }
+        let uri =
+            record_boot_attestation(opts.slab_cfg, w, &outcome.report, opts.policy_feed, verdict)?;
+        if !opts.quiet {
+            println!("  attestation: {uri}");
+        }
     }
 
-    Ok(ok)
+    Ok(outcome.ok)
+}
+
+fn read_hook_payload() -> Value {
+    if io::stdin().is_terminal() {
+        return Value::Null;
+    }
+    let mut buf = String::new();
+    if io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str(&buf).unwrap_or(Value::Null)
+}
+
+fn extract_hook_repo_path(payload: &Value) -> PathBuf {
+    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
+        && !cwd.is_empty()
+    {
+        return PathBuf::from(cwd);
+    }
+    if let Some(first) = payload
+        .get("workspacePaths")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        && !first.is_empty()
+    {
+        return PathBuf::from(first);
+    }
+    PathBuf::from(".")
+}
+
+fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>) -> ExitCode {
+    let payload = read_hook_payload();
+    let repo_path = extract_hook_repo_path(&payload);
+    let check_opts = CheckOpts {
+        path: &repo_path,
+        store_path: opts.store_path,
+        verify: opts.verify,
+        allowed_signers: opts.allowed_signers,
+        principal: opts.principal,
+        policy_feed: opts.policy_feed,
+        min_seq: opts.min_seq,
+        record: false,
+        wallet: None,
+        quiet: true,
+        slab_cfg: opts.slab_cfg,
+    };
+
+    let failure_msg: Option<String> = match evaluate_check(&check_opts) {
+        Ok(outcome) if outcome.ok => None,
+        Ok(outcome) => {
+            let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
+            if !outcome.details.is_empty() {
+                msg.push('\n');
+                msg.push_str(&outcome.details.join("\n"));
+            }
+            Some(msg)
+        }
+        Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
+    };
+
+    match harness {
+        HookHarness::Claude => match failure_msg {
+            None => ExitCode::SUCCESS,
+            Some(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
+        HookHarness::Agy => {
+            let event = payload
+                .get("hookEventName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PreToolUse");
+            let out = match (event, failure_msg) {
+                ("PreToolUse", None) => json!({ "decision": "allow" }),
+                ("PreToolUse", Some(reason)) => json!({ "decision": "deny", "reason": reason }),
+                ("PreInvocation", None) => json!({}),
+                ("PreInvocation", Some(msg)) => json!({
+                    "injectSteps": [{ "errorMessage": { "userMessage": msg } }],
+                    "terminationBehavior": "terminate"
+                }),
+                (_, None) => json!({}),
+                (_, Some(msg)) => json!({
+                    "injectSteps": [{ "errorMessage": { "userMessage": msg } }]
+                }),
+            };
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -368,6 +546,7 @@ fn real_main() -> Result<ExitCode> {
             min_seq,
             record,
             wallet,
+            quiet,
         } => {
             let ok = run_check(&CheckOpts {
                 path: &path,
@@ -379,6 +558,7 @@ fn real_main() -> Result<ExitCode> {
                 min_seq,
                 record,
                 wallet: wallet.as_deref(),
+                quiet,
                 slab_cfg: &slab_cfg,
             })?;
             Ok(if ok {
@@ -396,6 +576,7 @@ fn real_main() -> Result<ExitCode> {
             min_seq,
             record,
             wallet,
+            quiet,
             command,
         } => {
             let ok = run_check(&CheckOpts {
@@ -408,6 +589,7 @@ fn real_main() -> Result<ExitCode> {
                 min_seq,
                 record,
                 wallet: wallet.as_deref(),
+                quiet,
                 slab_cfg: &slab_cfg,
             })?;
             if !ok {
@@ -420,6 +602,29 @@ fn real_main() -> Result<ExitCode> {
                 .with_context(|| format!("failed to launch `{}`", command[0]))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
+        Cmd::Hook {
+            harness,
+            verify,
+            allowed_signers,
+            principal,
+            policy_feed,
+            min_seq,
+        } => Ok(run_hook(
+            harness,
+            &CheckOpts {
+                path: Path::new("."),
+                store_path: &store_path,
+                verify,
+                allowed_signers: allowed_signers.as_deref(),
+                principal: principal.as_deref(),
+                policy_feed: policy_feed.as_deref(),
+                min_seq,
+                record: false,
+                wallet: None,
+                quiet: true,
+                slab_cfg: &slab_cfg,
+            },
+        )),
         Cmd::Install { harness, verify } => {
             install_harness(harness, verify)?;
             Ok(ExitCode::SUCCESS)
@@ -448,5 +653,23 @@ fn real_main() -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_hook_repo_path_prefers_cwd_then_workspace_paths() {
+        assert_eq!(
+            extract_hook_repo_path(&json!({ "cwd": "/tmp/a", "workspacePaths": ["/tmp/b"] })),
+            PathBuf::from("/tmp/a")
+        );
+        assert_eq!(
+            extract_hook_repo_path(&json!({ "workspacePaths": ["/tmp/b"] })),
+            PathBuf::from("/tmp/b")
+        );
+        assert_eq!(extract_hook_repo_path(&Value::Null), PathBuf::from("."));
     }
 }

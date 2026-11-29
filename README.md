@@ -26,15 +26,16 @@ agent-gate run /path/to/repo --verify gpg -- claude
 
 ## Harness plugins (Claude Code, Antigravity, OpenCode)
 
-Install a global user-level `SessionStart` hook/plugin in one command:
+Install global user-level **session-start + mid-session (`PreToolUse` / `tool.execute.before`)** hooks in one command:
 
 ```sh
-agent-gate install claude    # merges SessionStart hook into ~/.claude/settings.json
-agent-gate install agy       # installs native plugin to ~/.gemini/config/plugins/agent-gate/
-agent-gate install opencode  # installs plugin to ~/.config/opencode/plugins/agent-gate.ts
+agent-gate install claude    # merges SessionStart + PreToolUse hooks into ~/.claude/settings.json
+agent-gate install agy       # installs native plugin (SessionStart + PreToolUse) to ~/.gemini/config/plugins/agent-gate/
+agent-gate install opencode  # installs plugin (session.created + tool.execute.before) to ~/.config/opencode/plugins/agent-gate.ts
 ```
 
-Ready-to-use plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
+- **Mid-session tamper protection:** `PreToolUse` (Claude Code & Antigravity via `agent-gate hook <claude|agy>`) and `tool.execute.before` (OpenCode via `agent-gate check --quiet`) re-verify config hashes before every tool call — silently on pass, blocking immediately if an agent config file is modified, added, or removed mid-session (e.g., via `git pull` or a write tool).
+- Ready-to-use plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
 
 > For the strongest guarantee (blocking before the host reads any repo files), wrap launches with `agent-gate run -- <claude|agy|opencode>`.
 
