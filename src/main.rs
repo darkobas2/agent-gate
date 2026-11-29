@@ -1,3 +1,4 @@
+mod install;
 mod scanner;
 mod slab_backend;
 mod store;
@@ -10,6 +11,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use crate::install::{Harness, install_harness};
 use crate::scanner::{ScanReport, scan_repo};
 use crate::slab_backend::{
     SlabConfig, check_against_policy, fetch_policy_feed, policy_from_scan, publish_policy_feed,
@@ -122,6 +124,15 @@ enum Cmd {
         /// Command to run after verification passes (after `--`)
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Install user-level plugin/hook for Claude Code, Antigravity (agy), or OpenCode
+    Install {
+        /// Target AI coding harness
+        #[arg(value_enum)]
+        harness: Harness,
+        /// Verification mode the hook will enforce (default: gpg)
+        #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
+        verify: SignMode,
     },
     /// [experimental] Manage Slab-backed policy feeds
     Slab {
@@ -390,6 +401,10 @@ fn real_main() -> Result<ExitCode> {
                 .status()
                 .with_context(|| format!("failed to launch `{}`", command[0]))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+        Cmd::Install { harness, verify } => {
+            install_harness(harness, verify)?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Slab { sub } => match sub {
             SlabCmd::InitPolicy { path, out } => {

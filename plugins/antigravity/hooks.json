@@ -1,0 +1,11 @@
+{
+  "agent-gate": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-gate check --verify gpg .",
+        "timeout": 15
+      }
+    ]
+  }
+}

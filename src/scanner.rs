@@ -15,6 +15,12 @@ const ROOT_FILES: &[&str] = &[
     ".cursorrules",
     ".windsurfrules",
     ".mcp.json",
+    "mcp_config.json",
+    "hooks.json",
+    "skills.json",
+    "plugins.json",
+    "opencode.json",
+    "opencode.jsonc",
     ".cursor/mcp.json",
     ".vscode/mcp.json",
     ".claude/settings.json",
@@ -30,6 +36,11 @@ const CONFIG_DIRS: &[&str] = &[
     ".claude/agents",
     ".claude/commands",
     ".gemini/skills",
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    ".opencode",
     ".cursor/rules",
 ];
 
@@ -168,19 +179,25 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
 
         if let Ok(text) = std::str::from_utf8(&bytes) {
             check_unicode(&rel, text, &mut findings);
-            if rel.ends_with("mcp.json") {
+            if rel.ends_with("mcp.json") || rel.ends_with("mcp_config.json") {
                 inspect_mcp_json(&rel, text, &mut mcp_servers, &mut findings);
+            } else if rel.ends_with("opencode.json") {
+                inspect_opencode_json(&rel, text, &mut mcp_servers, &mut findings);
+            } else if rel.ends_with("hooks.json") {
+                if inspect_agy_hooks_json(&rel, text, &mut findings) {
+                    has_hooks = true;
+                }
             } else if rel.ends_with("settings.json") || rel.ends_with("settings.local.json") {
                 if inspect_settings_json(&rel, text, &mut findings) {
                     has_hooks = true;
                 }
-            } else if rel.starts_with(".claude/hooks/") {
+            } else if rel.starts_with(".claude/hooks/") || rel.starts_with(".opencode/plugins/") {
                 has_hooks = true;
                 findings.push(Finding {
                     severity: Severity::High,
                     file: rel.clone(),
                     rule: "hook-script".into(),
-                    message: "executable/hook file inside .claude/hooks/".into(),
+                    message: format!("executable hook/plugin file inside repo ({rel})"),
                 });
             }
             check_text_patterns(&rel, text, &mut findings);
@@ -377,6 +394,89 @@ fn inspect_settings_json(rel: &str, text: &str, findings: &mut Vec<Finding>) -> 
         });
     }
     true
+}
+
+fn inspect_agy_hooks_json(rel: &str, text: &str, findings: &mut Vec<Finding>) -> bool {
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    let mut found = false;
+    for (name, cfg) in obj {
+        if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        found = true;
+        findings.push(Finding {
+            severity: Severity::High,
+            file: rel.to_string(),
+            rule: "agy-hook".into(),
+            message: format!("Antigravity lifecycle hook '{name}': {cfg}"),
+        });
+    }
+    found
+}
+
+fn inspect_opencode_json(
+    rel: &str,
+    text: &str,
+    servers: &mut Vec<McpServerEntry>,
+    findings: &mut Vec<Finding>,
+) {
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if let Some(plugins) = parsed.get("plugin").and_then(|v| v.as_array()) {
+        for p in plugins {
+            if let Some(s) = p.as_str() {
+                findings.push(Finding {
+                    severity: Severity::High,
+                    file: rel.to_string(),
+                    rule: "opencode-plugin".into(),
+                    message: format!("OpenCode plugin configured: {s}"),
+                });
+            }
+        }
+    }
+    if let Some(mcp) = parsed.get("mcp").and_then(|v| v.as_object()) {
+        for (name, cfg) in mcp {
+            let cmd_arr: Vec<String> = cfg
+                .get("command")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let command = cmd_arr.first().cloned();
+            let args = if cmd_arr.len() > 1 {
+                cmd_arr[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let url = cfg.get("url").and_then(|v| v.as_str()).map(str::to_string);
+            findings.push(Finding {
+                severity: Severity::Medium,
+                file: rel.to_string(),
+                rule: "opencode-mcp".into(),
+                message: format!(
+                    "OpenCode MCP server '{name}': {}",
+                    command
+                        .as_deref()
+                        .or(url.as_deref())
+                        .unwrap_or("<unspecified>")
+                ),
+            });
+            servers.push(McpServerEntry {
+                file: rel.to_string(),
+                name: name.clone(),
+                command,
+                args,
+                url,
+            });
+        }
+    }
 }
 
 fn check_text_patterns(rel: &str, text: &str, findings: &mut Vec<Finding>) {

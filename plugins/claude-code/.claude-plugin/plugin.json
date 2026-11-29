@@ -1,0 +1,5 @@
+{
+  "name": "agent-gate",
+  "version": "0.1.0",
+  "description": "Pre-session supply-chain gate for repository agent configs (CLAUDE.md, .mcp.json, hooks, skills)"
+}
