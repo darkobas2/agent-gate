@@ -1,0 +1,14 @@
+[package]
+name = "agent-gate"
+version = "0.1.0"
+edition = "2024"
+description = "Pre-session supply-chain gate for AI coding agent configs (CLAUDE.md, .mcp.json, hooks, skills)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
