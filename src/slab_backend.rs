@@ -111,22 +111,78 @@ pub fn parse_feed_spec(spec: &str) -> Result<(&str, &str)> {
     Ok((owner, topic))
 }
 
-pub fn fetch_policy_feed(cfg: &SlabConfig, feed_spec: &str) -> Result<(String, PolicyManifest)> {
+#[derive(Debug, Clone, Deserialize)]
+struct FeedGetJson {
+    seq: u64,
+    uri: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchedPolicy {
+    pub seq: u64,
+    pub uri: String,
+    pub policy: PolicyManifest,
+}
+
+pub fn fetch_policy_feed(
+    cfg: &SlabConfig,
+    feed_spec: &str,
+    min_seq: Option<u64>,
+    state_path: Option<&Path>,
+) -> Result<FetchedPolicy> {
     let (owner, topic) = parse_feed_spec(feed_spec)?;
     let out = cfg
         .base_cmd()
-        .args(["feed", "get", "--owner", owner, "--topic", topic])
+        .args(["feed", "get", "--owner", owner, "--topic", topic, "--json"])
         .output()
         .with_context(|| format!("failed to invoke `{}` for feed get", cfg.slab_bin.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("slab feed get failed:\n{err}");
+        bail!("slab feed get --json failed:\n{err}");
     }
-    let uri = String::from_utf8_lossy(&out.stdout)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout
         .lines()
-        .rfind(|l| l.trim().starts_with("slab://"))
-        .map(|l| l.trim().to_string())
-        .context("slab feed get did not return a slab:// URI")?;
+        .rfind(|l| l.trim().starts_with('{'))
+        .context("slab feed get --json did not output a JSON object")?;
+    let parsed: FeedGetJson = serde_json::from_str(json_line.trim())
+        .context("parsing JSON from `slab feed get --json`")?;
+
+    if let Some(req) = min_seq
+        && parsed.seq < req
+    {
+        bail!(
+            "policy feed rollback/stale: got seq {}, but --min-seq requires >= {}",
+            parsed.seq,
+            req
+        );
+    }
+
+    // Check and update local monotonic high-water mark to catch feed rollbacks.
+    if let Some(sp) = state_path {
+        let key = format!("{owner}/{topic}");
+        let mut hwm: BTreeMap<String, u64> = if sp.exists() {
+            let raw = fs::read(sp)?;
+            serde_json::from_slice(&raw).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(&prev) = hwm.get(&key)
+            && parsed.seq < prev
+        {
+            bail!(
+                "policy feed ROLLBACK detected for {key}: saw seq {}, previously saw seq {prev}",
+                parsed.seq
+            );
+        }
+        if hwm.get(&key).copied().unwrap_or(0) < parsed.seq {
+            hwm.insert(key, parsed.seq);
+            if let Some(parent) = sp.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(sp, serde_json::to_vec_pretty(&hwm)?);
+        }
+    }
 
     let tmp = tempfile::NamedTempFile::new()?;
     let tmp_path = tmp.path().to_path_buf();
@@ -141,7 +197,7 @@ pub fn fetch_policy_feed(cfg: &SlabConfig, feed_spec: &str) -> Result<(String, P
         .with_context(|| format!("failed to invoke `{}` for get", cfg.slab_bin.display()))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{uri}")?;
+        writeln!(stdin, "{}", parsed.uri)?;
     }
     let get_out = child.wait_with_output()?;
     if !get_out.status.success() {
@@ -151,7 +207,11 @@ pub fn fetch_policy_feed(cfg: &SlabConfig, feed_spec: &str) -> Result<(String, P
     let bytes = fs::read(&tmp_path)?;
     let policy: PolicyManifest =
         serde_json::from_slice(&bytes).context("parsing PolicyManifest from Slab feed")?;
-    Ok((uri, policy))
+    Ok(FetchedPolicy {
+        seq: parsed.seq,
+        uri: parsed.uri,
+        policy,
+    })
 }
 
 pub fn publish_policy_feed(
