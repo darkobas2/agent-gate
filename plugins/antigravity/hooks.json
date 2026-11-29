@@ -3,8 +3,20 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "agent-gate check --verify gpg .",
+        "command": "agent-gate hook agy --verify gpg",
         "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-gate hook agy --verify gpg",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

@@ -95,6 +95,7 @@ pub fn load_verified(
     mode: SignMode,
     allowed_signers: Option<&Path>,
     principal: Option<&str>,
+    quiet: bool,
 ) -> Result<ApprovalStore> {
     if !store_path.exists() {
         bail!(
@@ -151,10 +152,12 @@ pub fn load_verified(
             }
         }
         SignMode::Unsigned => {
-            eprintln!(
-                "warning: --verify unsigned (TOFU hash-only mode); a compromised agent under your UID could modify {}",
-                store_path.display()
-            );
+            if !quiet {
+                eprintln!(
+                    "warning: --verify unsigned (TOFU hash-only mode); a compromised agent under your UID could modify {}",
+                    store_path.display()
+                );
+            }
         }
     }
 
@@ -267,7 +270,7 @@ mod tests {
         );
         save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
 
-        let loaded = load_verified(&store_path, SignMode::Unsigned, None, None).unwrap();
+        let loaded = load_verified(&store_path, SignMode::Unsigned, None, None, false).unwrap();
         let approved = loaded.repos.get(&scan1.repo_root).unwrap();
         assert!(diff_against_approval(&scan1, approved).is_clean());
 

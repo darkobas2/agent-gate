@@ -22,13 +22,32 @@ fn home_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(h))
 }
 
-fn check_command(verify: SignMode) -> String {
-    format!("agent-gate check --verify {verify} .")
+fn ensure_claude_event(hooks: &mut serde_json::Map<String, Value>, event: &str, cmd: &str) -> Result<bool> {
+    let entry = hooks
+        .entry(event)
+        .or_insert_with(|| json!([]));
+    let arr = entry
+        .as_array_mut()
+        .with_context(|| format!("hooks.{event} must be a JSON array"))?;
+
+    if arr.iter().any(|v| v.to_string().contains("agent-gate ")) {
+        return Ok(false);
+    }
+
+    arr.push(json!({
+        "matcher": "",
+        "hooks": [
+            {
+                "type": "command",
+                "command": cmd
+            }
+        ]
+    }));
+    Ok(true)
 }
 
 pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
     let home = home_dir()?;
-    let cmd = check_command(verify);
 
     match harness {
         Harness::Claude => {
@@ -43,37 +62,29 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 json!({})
             };
 
-            let hook_entry = json!({
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd
-                    }
-                ]
-            });
-
+            let cmd = format!("agent-gate hook claude --verify {verify}");
             let hooks = doc
                 .as_object_mut()
                 .context("~/.claude/settings.json must be a JSON object")?
                 .entry("hooks")
-                .or_insert_with(|| json!({}));
-            let session_start = hooks
+                .or_insert_with(|| json!({}))
                 .as_object_mut()
-                .context("hooks must be a JSON object")?
-                .entry("SessionStart")
-                .or_insert_with(|| json!([]));
-            let arr = session_start
-                .as_array_mut()
-                .context("hooks.SessionStart must be a JSON array")?;
+                .context("hooks must be a JSON object")?;
 
-            let already = arr.iter().any(|v| v.to_string().contains("agent-gate check"));
-            if !already {
-                arr.push(hook_entry);
+            let added_start = ensure_claude_event(hooks, "SessionStart", &cmd)?;
+            let added_pre = ensure_claude_event(hooks, "PreToolUse", &cmd)?;
+
+            if added_start || added_pre {
                 fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
-                println!("Installed Claude Code SessionStart hook in {}", settings_path.display());
+                println!(
+                    "Installed Claude Code SessionStart + PreToolUse hooks in {}",
+                    settings_path.display()
+                );
             } else {
-                println!("Claude Code SessionStart hook already present in {}", settings_path.display());
+                println!(
+                    "Claude Code SessionStart + PreToolUse hooks already present in {}",
+                    settings_path.display()
+                );
             }
         }
         Harness::Agy => {
@@ -84,9 +95,10 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 .join("agent-gate");
             fs::create_dir_all(&dir)?;
 
+            let cmd = format!("agent-gate hook agy --verify {verify}");
             let plugin_json = json!({
                 "name": "agent-gate",
-                "description": "Pre-session supply-chain gate for repository agent configs"
+                "description": "Pre-session and mid-session supply-chain gate for repository agent configs"
             });
             let hooks_json = json!({
                 "agent-gate": {
@@ -95,6 +107,18 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                             "type": "command",
                             "command": cmd,
                             "timeout": 15
+                        }
+                    ],
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": cmd,
+                                    "timeout": 10
+                                }
+                            ]
                         }
                     ]
                 }
@@ -108,7 +132,10 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 dir.join("hooks.json"),
                 serde_json::to_vec_pretty(&hooks_json)?,
             )?;
-            println!("Installed Antigravity native plugin in {}", dir.display());
+            println!(
+                "Installed Antigravity native plugin (SessionStart + PreToolUse) in {}",
+                dir.display()
+            );
         }
         Harness::Opencode => {
             let dir = home
@@ -121,8 +148,9 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 r#"import {{ execSync }} from "node:child_process";
 
 export const AgentGatePlugin = async ({{ directory }}: {{ directory: string }}) => {{
-  const runGate = () => {{
-    execSync("agent-gate check --verify {verify} .", {{
+  const runGate = (quiet: boolean) => {{
+    const flag = quiet ? " --quiet" : "";
+    execSync(`agent-gate check${{flag}} --verify {verify} .`, {{
       cwd: directory,
       stdio: "inherit",
     }});
@@ -130,14 +158,20 @@ export const AgentGatePlugin = async ({{ directory }}: {{ directory: string }}) 
 
   return {{
     "session.created": async () => {{
-      runGate();
+      runGate(false);
+    }},
+    "tool.execute.before": async () => {{
+      runGate(true);
     }},
   }};
 }};
 "#
             );
             fs::write(&plugin_path, ts)?;
-            println!("Installed OpenCode plugin in {}", plugin_path.display());
+            println!(
+                "Installed OpenCode plugin (session.created + tool.execute.before) in {}",
+                plugin_path.display()
+            );
         }
     }
 
