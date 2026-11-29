@@ -5,7 +5,7 @@ mod store;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
@@ -186,29 +186,29 @@ fn print_scan(report: &ScanReport) {
     }
 }
 
-fn run_check(
-    path: &PathBuf,
-    store_path: &PathBuf,
+struct CheckOpts<'a> {
+    path: &'a Path,
+    store_path: &'a Path,
     verify: SignMode,
-    allowed_signers: Option<&PathBuf>,
-    principal: Option<&str>,
-    policy_feed: Option<&str>,
+    allowed_signers: Option<&'a Path>,
+    principal: Option<&'a str>,
+    policy_feed: Option<&'a str>,
     min_seq: Option<u64>,
     record: bool,
-    wallet: Option<&PathBuf>,
-    slab_cfg: &SlabConfig,
-) -> Result<bool> {
-    let report = scan_repo(path)?;
+    wallet: Option<&'a Path>,
+    slab_cfg: &'a SlabConfig,
+}
+
+fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
+    let report = scan_repo(opts.path)?;
     print_scan(&report);
 
     let mut ok = true;
 
-    if let Some(feed) = policy_feed {
+    if let Some(feed) = opts.policy_feed {
         println!("\n[experimental] Checking against Slab policy feed: {feed}");
-        let feed_state = store_path
-            .parent()
-            .map(|p| p.join("feed-seq.json"));
-        let fetched = fetch_policy_feed(slab_cfg, feed, min_seq, feed_state.as_deref())?;
+        let feed_state = opts.store_path.parent().map(|p| p.join("feed-seq.json"));
+        let fetched = fetch_policy_feed(opts.slab_cfg, feed, opts.min_seq, feed_state.as_deref())?;
         println!("  fetched policy seq={} uri={}", fetched.seq, fetched.uri);
         let violations = check_against_policy(&report, &fetched.policy);
         if violations.is_empty() {
@@ -222,30 +222,32 @@ fn run_check(
         }
     } else {
         let store = load_verified(
-            store_path,
-            verify,
-            allowed_signers.map(|p| p.as_path()),
-            principal,
+            opts.store_path,
+            opts.verify,
+            opts.allowed_signers,
+            opts.principal,
         )?;
         match store.repos.get(&report.repo_root) {
             None => {
                 ok = false;
                 println!(
                     "\nLocal approval: FAIL (repo not approved in {}; run `agent-gate approve`)",
-                    store_path.display()
+                    opts.store_path.display()
                 );
             }
             Some(approved) => {
                 let diff = diff_against_approval(&report, approved);
                 if diff.is_clean() {
                     println!(
-                        "\nLocal approval ({verify}): PASS ({} files verified)",
+                        "\nLocal approval ({}): PASS ({} files verified)",
+                        opts.verify,
                         report.files.len()
                     );
                 } else {
                     ok = false;
                     println!(
-                        "\nLocal approval ({verify}): FAIL ({} change(s) detected)",
+                        "\nLocal approval ({}): FAIL ({} change(s) detected)",
+                        opts.verify,
                         diff.changes.len()
                     );
                     for c in &diff.changes {
@@ -260,11 +262,13 @@ fn run_check(
         }
     }
 
-    if record {
-        let w = wallet.context("--wallet <wallet|budget.json> is required with --record")?;
+    if opts.record {
+        let w = opts
+            .wallet
+            .context("--wallet <wallet|budget.json> is required with --record")?;
         let verdict = if ok { "pass" } else { "fail" };
         println!("\n[experimental] Recording immutable boot attestation to Slab...");
-        let uri = record_boot_attestation(slab_cfg, w, &report, policy_feed, verdict)?;
+        let uri = record_boot_attestation(opts.slab_cfg, w, &report, opts.policy_feed, verdict)?;
         println!("  attestation: {uri}");
     }
 
@@ -365,18 +369,18 @@ fn real_main() -> Result<ExitCode> {
             record,
             wallet,
         } => {
-            let ok = run_check(
-                &path,
-                &store_path,
+            let ok = run_check(&CheckOpts {
+                path: &path,
+                store_path: &store_path,
                 verify,
-                allowed_signers.as_ref(),
-                principal.as_deref(),
-                policy_feed.as_deref(),
+                allowed_signers: allowed_signers.as_deref(),
+                principal: principal.as_deref(),
+                policy_feed: policy_feed.as_deref(),
                 min_seq,
                 record,
-                wallet.as_ref(),
-                &slab_cfg,
-            )?;
+                wallet: wallet.as_deref(),
+                slab_cfg: &slab_cfg,
+            })?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -394,18 +398,18 @@ fn real_main() -> Result<ExitCode> {
             wallet,
             command,
         } => {
-            let ok = run_check(
-                &path,
-                &store_path,
+            let ok = run_check(&CheckOpts {
+                path: &path,
+                store_path: &store_path,
                 verify,
-                allowed_signers.as_ref(),
-                principal.as_deref(),
-                policy_feed.as_deref(),
+                allowed_signers: allowed_signers.as_deref(),
+                principal: principal.as_deref(),
+                policy_feed: policy_feed.as_deref(),
                 min_seq,
                 record,
-                wallet.as_ref(),
-                &slab_cfg,
-            )?;
+                wallet: wallet.as_deref(),
+                slab_cfg: &slab_cfg,
+            })?;
             if !ok {
                 eprintln!("\nagent-gate: BLOCKED — refusing to launch `{}`", command[0]);
                 return Ok(ExitCode::from(1));

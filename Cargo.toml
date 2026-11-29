@@ -6,7 +6,6 @@ description = "Pre-session supply-chain gate for AI coding agent configs (CLAUDE
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/darkobas2/agent-gate"
-homepage = "https://github.com/darkobas2/agent-gate"
 keywords = ["security", "ai-agents", "supply-chain", "mcp", "claude"]
 categories = ["command-line-utilities", "development-tools"]
 
