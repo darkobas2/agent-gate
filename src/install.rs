@@ -11,6 +11,10 @@ use crate::store::SignMode;
 pub enum Harness {
     /// Claude Code (~/.claude/settings.json SessionStart hook + plugin bundle)
     Claude,
+    /// Cursor (~/.cursor/hooks.json preToolUse hook, failClosed)
+    Cursor,
+    /// VS Code / GitHub Copilot (~/.copilot/hooks/agent-gate.json preToolUse hook)
+    Vscode,
     /// Antigravity (~/.gemini/config/plugins/agent-gate/ native plugin)
     Agy,
     /// OpenCode (~/.config/opencode/plugins/agent-gate.ts plugin)
@@ -170,6 +174,93 @@ export const AgentGatePlugin = async ({{ directory }}: {{ directory: string }}) 
             println!(
                 "Installed OpenCode plugin (session.created + tool.execute.before) in {}",
                 plugin_path.display()
+            );
+        }
+        Harness::Cursor => {
+            let hooks_path = home.join(".cursor").join("hooks.json");
+            if let Some(parent) = hooks_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut doc: Value = if hooks_path.exists() {
+                let raw = fs::read_to_string(&hooks_path)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "version": 1 }))
+            } else {
+                json!({ "version": 1 })
+            };
+            let root = doc
+                .as_object_mut()
+                .context("~/.cursor/hooks.json must be a JSON object")?;
+            root.entry("version").or_insert_with(|| json!(1));
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
+            let arr = hooks
+                .entry("preToolUse")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .context("hooks.preToolUse must be a JSON array")?;
+
+            let cmd = format!("agent-gate hook cursor --verify {verify}");
+            let mut updated = false;
+            let mut found = false;
+            for item in arr.iter_mut() {
+                if item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("agent-gate "))
+                {
+                    found = true;
+                    if item.get("command").and_then(Value::as_str) != Some(cmd.as_str()) {
+                        item["command"] = json!(cmd);
+                        updated = true;
+                    }
+                    if item.get("failClosed").and_then(Value::as_bool) != Some(true) {
+                        item["failClosed"] = json!(true);
+                        updated = true;
+                    }
+                    break;
+                }
+            }
+            if !found {
+                arr.push(json!({ "command": cmd, "failClosed": true }));
+                updated = true;
+            }
+            if updated {
+                fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+                println!(
+                    "Installed Cursor preToolUse (failClosed) hook in {}",
+                    hooks_path.display()
+                );
+            } else {
+                println!(
+                    "Cursor agent-gate hook already present in {}",
+                    hooks_path.display()
+                );
+            }
+        }
+        Harness::Vscode => {
+            let dir = home.join(".copilot").join("hooks");
+            fs::create_dir_all(&dir)?;
+            let hooks_path = dir.join("agent-gate.json");
+            let cmd = format!("agent-gate hook vscode --verify {verify}");
+            let doc = json!({
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [
+                        {
+                            "type": "command",
+                            "bash": cmd,
+                            "timeoutSec": 15
+                        }
+                    ]
+                }
+            });
+            fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+            println!(
+                "Installed VS Code / Copilot preToolUse hook in {}",
+                hooks_path.display()
             );
         }
     }
