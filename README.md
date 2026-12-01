@@ -1,6 +1,10 @@
 # agent-gate
 
-Pre-session supply-chain gate for AI coding agents. Audits a repository's agent configuration (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, skills, rules) **before** your agent host trusts it.
+[![crates.io](https://img.shields.io/crates/v/agent-gate.svg)](https://crates.io/crates/agent-gate)
+[![CI](https://github.com/darkobas2/agent-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/darkobas2/agent-gate/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
+
+Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**). Audits a repository's agent configuration (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, skills, rules) **before** your agent host trusts it.
 
 - **Local by default:** offline static scanner + BLAKE3 hash approval store outside the repo (`~/.config/agent-gate/approved.json`), protected by **GPG**, **SSH (`ssh-keygen -Y`, FIDO2/YubiKey)**, or unsigned TOFU mode.
 - **Experimental Slab backend:** verify against an org's offline-signed Slab policy feed (`--policy-feed <owner>/<topic>`) and record immutable pre-session boot attestations to Slab (`--record --wallet budget.json`).
@@ -24,12 +28,14 @@ agent-gate approve /path/to/repo --sign unsigned
 agent-gate run /path/to/repo --verify gpg -- claude
 ```
 
-## Harness plugins (Claude Code, Antigravity, OpenCode)
+## Harness plugins (Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode)
 
 Install global user-level **session-start + mid-session (`PreToolUse` / `tool.execute.before`)** hooks in one command:
 
 ```sh
 agent-gate install claude    # merges SessionStart + PreToolUse hooks into ~/.claude/settings.json
+agent-gate install cursor    # merges failClosed preToolUse hook into ~/.cursor/hooks.json
+agent-gate install vscode    # installs ~/.copilot/hooks/agent-gate.json (VS Code / Copilot)
 agent-gate install agy       # installs native plugin (SessionStart + PreToolUse) to ~/.gemini/config/plugins/agent-gate/
 agent-gate install opencode  # installs plugin (session.created + tool.execute.before) to ~/.config/opencode/plugins/agent-gate.ts
 ```
@@ -61,3 +67,7 @@ agent-gate check /path/to/repo \
   --policy-feed <64-hex-owner>/agent-policy \
   --record --wallet budget.json
 ```
+
+## Teams & Enterprise
+
+The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team needs fleet-wide signed repo approvals, MDM deployment, SIEM audit streaming, or hardening alongside [`agent-taint`](https://github.com/darkobas2/agent-taint), open an issue in [darkobas2/agent-gate](https://github.com/darkobas2/agent-gate/issues).

@@ -202,6 +202,10 @@ enum SlabCmd {
 enum HookHarness {
     /// Claude Code lifecycle hook (stdin JSON with cwd; exit code 2 blocks on failure)
     Claude,
+    /// Cursor lifecycle hook (~/.cursor/hooks.json preToolUse; JSON permission + exit 2 on failure)
+    Cursor,
+    /// VS Code / GitHub Copilot lifecycle hook (~/.copilot/hooks/agent-gate.json preToolUse)
+    Vscode,
     /// Antigravity lifecycle hook (stdin JSON with cwd/workspacePaths & hookEventName; stdout JSON decision)
     Agy,
 }
@@ -395,14 +399,16 @@ fn extract_hook_repo_path(payload: &Value) -> PathBuf {
     {
         return PathBuf::from(cwd);
     }
-    if let Some(first) = payload
-        .get("workspacePaths")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_str())
-        && !first.is_empty()
-    {
-        return PathBuf::from(first);
+    for key in ["workspacePaths", "workspace_roots"] {
+        if let Some(first) = payload
+            .get(key)
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            && !first.is_empty()
+        {
+            return PathBuf::from(first);
+        }
     }
     PathBuf::from(".")
 }
@@ -443,6 +449,41 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>) -> ExitCode {
             Some(msg) => {
                 eprintln!("{msg}");
                 ExitCode::from(2)
+            }
+        },
+        HookHarness::Cursor => match failure_msg {
+            None => {
+                println!("{}", json!({ "permission": "allow", "decision": "allow" }));
+                ExitCode::SUCCESS
+            }
+            Some(msg) => {
+                println!(
+                    "{}",
+                    json!({
+                        "permission": "deny",
+                        "decision": "deny",
+                        "reason": msg,
+                        "user_message": msg,
+                        "agent_message": msg,
+                    })
+                );
+                ExitCode::from(2)
+            }
+        },
+        HookHarness::Vscode => match failure_msg {
+            None => {
+                println!("{}", json!({ "permissionDecision": "allow" }));
+                ExitCode::SUCCESS
+            }
+            Some(msg) => {
+                println!(
+                    "{}",
+                    json!({
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": msg
+                    })
+                );
+                ExitCode::SUCCESS
             }
         },
         HookHarness::Agy => {
