@@ -1,9 +1,9 @@
+mod guards;
 mod install;
 mod scanner;
 mod slab_backend;
 mod store;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -245,6 +245,14 @@ struct CheckOutcome {
     details: Vec<String>,
 }
 
+/// Changes to agent-taint since it was pinned at approval; `None` when not pinned or unchanged.
+fn guard_changes(store: &ApprovalStore) -> Option<Vec<String>> {
+    let approved = store.guards.as_ref()?;
+    let home = install::home_dir().ok()?;
+    let changed = guards::diff(approved, &guards::snapshot(&home));
+    (!changed.is_empty()).then_some(changed)
+}
+
 fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
     let report = scan_repo(opts.path)?;
     let mut header_lines = Vec::new();
@@ -289,6 +297,14 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
                     report.repo_root,
                     opts.store_path.display()
                 );
+            }
+            Some(_) if let Some(changed) = guard_changes(&store) => {
+                ok = false;
+                summary = format!(
+                    "Runtime guard: FAIL ({} change(s) to agent-taint since approval)",
+                    changed.len()
+                );
+                details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
             }
             Some(approved) => {
                 let diff = diff_against_approval(&report, approved);
@@ -504,15 +520,29 @@ fn real_main() -> Result<ExitCode> {
                 let bytes = fs::read(&store_path)?;
                 serde_json::from_slice(&bytes).unwrap_or(ApprovalStore {
                     version: 1,
-                    repos: BTreeMap::new(),
+                    ..Default::default()
                 })
             } else {
                 ApprovalStore {
                     version: 1,
-                    repos: BTreeMap::new(),
+                    ..Default::default()
                 }
             };
             store.version = 1;
+            let guard = guards::snapshot(&install::home_dir()?);
+            if guard.is_installed() {
+                println!(
+                    "Pinning agent-taint: binary and {} Claude Code hook(s), {} plugin file(s)",
+                    guard.claude_hooks.len(),
+                    guard.plugin_files.len()
+                );
+                store.guards = Some(guard);
+            } else if store.guards.is_some() {
+                bail!(
+                    "agent-taint was pinned by an earlier approval but is not on PATH now; reinstall it, or remove `guards` from {} by hand to stop pinning it",
+                    store_path.display()
+                );
+            }
             store.repos.insert(
                 report.repo_root.clone(),
                 RepoApproval {
@@ -593,7 +623,10 @@ fn real_main() -> Result<ExitCode> {
                 slab_cfg: &slab_cfg,
             })?;
             if !ok {
-                eprintln!("\nagent-gate: BLOCKED — refusing to launch `{}`", command[0]);
+                eprintln!(
+                    "\nagent-gate: BLOCKED — refusing to launch `{}`",
+                    command[0]
+                );
                 return Ok(ExitCode::from(1));
             }
             let status = Command::new(&command[0])
