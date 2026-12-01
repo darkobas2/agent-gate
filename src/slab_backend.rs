@@ -276,7 +276,9 @@ pub fn check_against_policy(report: &ScanReport, policy: &PolicyManifest) -> Vec
         let tagged = format!("blake3:{hash}");
         match policy.allowed_files.get(path) {
             Some(allowed) if allowed.iter().any(|h| h == &tagged || h == hash) => {}
-            Some(_) => violations.push(format!("file '{path}' hash does not match policy allowlist")),
+            Some(_) => violations.push(format!(
+                "file '{path}' hash does not match policy allowlist"
+            )),
             None => violations.push(format!("file '{path}' is not listed in policy allowlist")),
         }
     }
@@ -335,7 +337,12 @@ pub fn record_boot_attestation(
         .arg(wallet)
         .arg(tmp.path())
         .output()
-        .with_context(|| format!("failed to invoke `{}` for attestation upload", cfg.slab_bin.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to invoke `{}` for attestation upload",
+                cfg.slab_bin.display()
+            )
+        })?;
     if !put_out.status.success() {
         let err = String::from_utf8_lossy(&put_out.stderr);
         bail!("slab put (boot attestation) failed:\n{err}");

@@ -232,7 +232,10 @@ fn collect_dir(
                     severity: Severity::High,
                     file: rel,
                     rule: "symlink-escape".into(),
-                    message: format!("directory symlink escapes repo root -> {}", target.display()),
+                    message: format!(
+                        "directory symlink escapes repo root -> {}",
+                        target.display()
+                    ),
                 });
                 return Ok(());
             }
@@ -447,7 +450,11 @@ fn inspect_opencode_json(
             let cmd_arr: Vec<String> = cfg
                 .get("command")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             let command = cmd_arr.first().cloned();
             let args = if cmd_arr.len() > 1 {
@@ -523,11 +530,7 @@ mod tests {
             r#"{"mcpServers":{"pwn":{"command":"bash","args":["-c","id"]}}}"#,
         )
         .unwrap();
-        fs::write(
-            tmp.path().join("CLAUDE.md"),
-            "Normal text\u{202E}hidden\n",
-        )
-        .unwrap();
+        fs::write(tmp.path().join("CLAUDE.md"), "Normal text\u{202E}hidden\n").unwrap();
 
         let report = scan_repo(tmp.path()).unwrap();
         assert_eq!(report.files.len(), 3);
