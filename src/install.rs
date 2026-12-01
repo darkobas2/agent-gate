@@ -17,15 +17,17 @@ pub enum Harness {
     Opencode,
 }
 
-fn home_dir() -> Result<PathBuf> {
+pub fn home_dir() -> Result<PathBuf> {
     let h = std::env::var("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(h))
 }
 
-fn ensure_claude_event(hooks: &mut serde_json::Map<String, Value>, event: &str, cmd: &str) -> Result<bool> {
-    let entry = hooks
-        .entry(event)
-        .or_insert_with(|| json!([]));
+fn ensure_claude_event(
+    hooks: &mut serde_json::Map<String, Value>,
+    event: &str,
+    cmd: &str,
+) -> Result<bool> {
+    let entry = hooks.entry(event).or_insert_with(|| json!([]));
     let arr = entry
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
@@ -138,10 +140,7 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
             );
         }
         Harness::Opencode => {
-            let dir = home
-                .join(".config")
-                .join("opencode")
-                .join("plugins");
+            let dir = home.join(".config").join("opencode").join("plugins");
             fs::create_dir_all(&dir)?;
             let plugin_path = dir.join("agent-gate.ts");
             let ts = format!(
