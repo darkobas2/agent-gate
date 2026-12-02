@@ -9,6 +9,16 @@ Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**,
 - **Local by default:** offline static scanner + BLAKE3 hash approval store outside the repo (`~/.config/agent-gate/approved.json`), protected by **GPG**, **SSH (`ssh-keygen -Y`, FIDO2/YubiKey)**, or unsigned TOFU mode.
 - **Experimental Slab backend:** verify against an org's offline-signed Slab policy feed (`--policy-feed <owner>/<topic>`) and record immutable pre-session boot attestations to Slab (`--record --wallet budget.json`).
 
+## Install
+
+```sh
+# Prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
+curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-gate/main/install.sh | bash
+
+# Or build from crates.io:
+cargo install agent-gate
+```
+
 ## Quick start (local)
 
 ```sh

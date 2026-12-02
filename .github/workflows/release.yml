@@ -1,35 +1,80 @@
 name: Release
+
 on:
   push:
-    tags: ['v*']
+    tags:
+      - "v*"
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - name: Package
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive
+        shell: bash
         run: |
-          name=agent-gate-${GITHUB_REF_NAME}-x86_64-linux
-          mkdir -p "$name"
-          cp target/release/agent-gate README.md "$name/"
-          cp -r plugins "$name/"
-          tar czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-      - name: Publish release
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          name="agent-gate-${tag}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/agent-gate" "dist/${name}/"
+          cp README.md "dist/${name}/"
+          cp -r plugins "dist/${name}/"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-gate-${{ matrix.target }}
+          path: agent-gate-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: artifacts
+        run: sha256sum agent-gate-*.tar.gz > SHA256SUMS
+
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" agent-gate-*.tar.gz* --generate-notes
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --title "agent-gate ${GITHUB_REF_NAME}" \
+            --generate-notes
 
   # crates.io Trusted Publishing: GitHub's OIDC identity is exchanged for a short-lived token.
-  # One-time setup on crates.io: agent-gate → Settings → Trusted Publishing → add
-  #   repository darkobas2/agent-gate, workflow release.yml.
   crates-io:
     needs: release
     runs-on: ubuntu-24.04
