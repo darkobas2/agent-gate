@@ -250,6 +250,21 @@ pub fn diff_against_approval(report: &ScanReport, approved: &RepoApproval) -> Di
     DiffResult { changes }
 }
 
+/// Remove entries from `store.repos` whose directory no longer exists on disk.
+/// Returns the sorted list of removed repo paths.
+pub fn prune_missing_repos(store: &mut ApprovalStore) -> Vec<String> {
+    let stale: Vec<String> = store
+        .repos
+        .keys()
+        .filter(|p| !Path::new(p).exists())
+        .cloned()
+        .collect();
+    for p in &stale {
+        store.repos.remove(p);
+    }
+    stale
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +306,29 @@ mod tests {
         let scan2 = scan_repo(repo.path()).unwrap();
         let diff = diff_against_approval(&scan2, approved);
         assert_eq!(diff.changes, vec![FileChange::Modified("CLAUDE.md".into())]);
+    }
+
+    #[test]
+    fn prune_missing_repos_removes_deleted_paths_only() {
+        let existing = tempfile::tempdir().unwrap();
+        let existing_path = existing.path().display().to_string();
+        let missing_path = "/tmp/agent-gate-nonexistent-worktree-999999".to_string();
+
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        let entry = RepoApproval {
+            approved_at_unix: 1,
+            sign_mode: SignMode::Unsigned,
+            files: BTreeMap::new(),
+        };
+        store.repos.insert(existing_path.clone(), entry.clone());
+        store.repos.insert(missing_path.clone(), entry);
+
+        let pruned = prune_missing_repos(&mut store);
+        assert_eq!(pruned, vec![missing_path]);
+        assert!(store.repos.contains_key(&existing_path));
+        assert_eq!(store.repos.len(), 1);
     }
 }
