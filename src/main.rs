@@ -88,6 +88,9 @@ enum Cmd {
         /// SSH private key path for `--sign ssh`
         #[arg(long)]
         ssh_key: Option<PathBuf>,
+        /// Pre-approve an upcoming agent-taint BLAKE3 binary hash (repeatable, for fleet upgrades)
+        #[arg(long = "allow-hash")]
+        allow_hashes: Vec<String>,
     },
     /// Approve the current repository's agent config hashes in the local store
     Approve {
@@ -290,7 +293,11 @@ struct CheckOutcome {
 fn guard_changes(store: &ApprovalStore) -> Option<Vec<String>> {
     let approved = store.guards.as_ref()?;
     let home = install::home_dir().ok()?;
-    let changed = guards::diff(approved, &guards::snapshot(&home));
+    let changed = guards::diff_with_allowlist(
+        approved,
+        &guards::snapshot(&home),
+        &store.allowed_guard_hashes,
+    );
     (!changed.is_empty()).then_some(changed)
 }
 
@@ -712,6 +719,7 @@ fn real_main() -> Result<ExitCode> {
             sign,
             gpg_key,
             ssh_key,
+            allow_hashes,
         } => {
             if !store_path.exists() {
                 bail!(
@@ -727,11 +735,26 @@ fn real_main() -> Result<ExitCode> {
                     "agent-taint is not on PATH; install it before running `agent-gate refresh-guards`"
                 );
             }
+            for raw in &allow_hashes {
+                let h = raw.trim().to_ascii_lowercase();
+                if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("invalid BLAKE3 hash for --allow-hash: {raw} (expected 64 hex chars)");
+                }
+                if !store.allowed_guard_hashes.contains(&h) {
+                    store.allowed_guard_hashes.push(h);
+                }
+            }
             println!(
                 "Re-pinning agent-taint: binary and {} Claude Code hook(s), {} plugin file(s)",
                 guard.claude_hooks.len(),
                 guard.plugin_files.len()
             );
+            if !store.allowed_guard_hashes.is_empty() {
+                println!(
+                    "Pre-approved upgrade binary hashes: {}",
+                    store.allowed_guard_hashes.len()
+                );
+            }
             store.guards = Some(guard);
             save_and_sign(
                 &store_path,
