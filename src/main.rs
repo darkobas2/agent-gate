@@ -20,8 +20,8 @@ use crate::slab_backend::{
     record_boot_attestation,
 };
 use crate::store::{
-    ApprovalStore, FileChange, RepoApproval, SignMode, default_store_path, diff_against_approval,
-    load_verified, now_unix, save_and_sign,
+    ApprovalStore, ApprovedRoot, FileChange, RepoApproval, SignMode, default_store_path,
+    diff_against_approval, load_verified, now_unix, resolve_approved_root, save_and_sign,
 };
 
 #[derive(Parser)]
@@ -276,13 +276,14 @@ fn guard_changes(store: &ApprovalStore) -> Option<Vec<String>> {
 }
 
 fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
-    let report = scan_repo(opts.path)?;
     let mut header_lines = Vec::new();
     let mut details = Vec::new();
+    let report;
     let ok;
     let summary;
 
     if let Some(feed) = opts.policy_feed {
+        report = scan_repo(opts.path)?;
         header_lines.push(format!(
             "\n[experimental] Checking against Slab policy feed: {feed}"
         ));
@@ -304,6 +305,8 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
             }
         }
     } else {
+        let canon_path = fs::canonicalize(opts.path)
+            .with_context(|| format!("cannot resolve repo path {}", opts.path.display()))?;
         let store = load_verified(
             opts.store_path,
             opts.verify,
@@ -311,8 +314,9 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
             opts.principal,
             opts.quiet,
         )?;
-        match store.repos.get(&report.repo_root) {
-            None => {
+        match resolve_approved_root(&canon_path, &store)? {
+            ApprovedRoot::NotApproved => {
+                report = scan_repo(&canon_path)?;
                 ok = false;
                 summary = format!(
                     "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
@@ -320,35 +324,67 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
                     opts.store_path.display()
                 );
             }
-            Some(_) if let Some(changed) = guard_changes(&store) => {
+            ApprovedRoot::NestedGitRepo {
+                nested_root,
+                ancestor,
+            } => {
+                report = scan_repo(&nested_root)?;
                 ok = false;
                 summary = format!(
-                    "Runtime guard: FAIL ({} change(s) to agent-taint since approval)",
-                    changed.len()
+                    "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
+                    nested_root.display(),
+                    ancestor.display(),
+                    nested_root.display()
                 );
-                details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
             }
-            Some(approved) => {
-                let diff = diff_against_approval(&report, approved);
-                if diff.is_clean() {
-                    ok = true;
-                    summary = format!(
-                        "Local approval ({}): PASS ({} files verified)",
-                        opts.verify,
-                        report.files.len()
-                    );
-                } else {
+            ApprovedRoot::SubdirHasConfigs {
+                subdir,
+                ancestor,
+                files,
+            } => {
+                report = scan_repo(&subdir)?;
+                ok = false;
+                summary = format!(
+                    "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
+                    subdir.display(),
+                    ancestor.display(),
+                    files.join(", "),
+                    subdir.display()
+                );
+            }
+            ApprovedRoot::Approved { root, approval } => {
+                report = scan_repo(&root)?;
+                if let Some(changed) = guard_changes(&store) {
                     ok = false;
                     summary = format!(
-                        "Local approval ({}): FAIL ({} change(s) detected)",
-                        opts.verify,
-                        diff.changes.len()
+                        "Runtime guard: FAIL ({} change(s) to agent-taint since approval)",
+                        changed.len()
                     );
-                    for c in &diff.changes {
-                        match c {
-                            FileChange::Added(p) => details.push(format!("  + NEW      {p}")),
-                            FileChange::Modified(p) => details.push(format!("  ~ MODIFIED {p}")),
-                            FileChange::Removed(p) => details.push(format!("  - REMOVED  {p}")),
+                    details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
+                } else {
+                    let diff = diff_against_approval(&report, approval);
+                    if diff.is_clean() {
+                        ok = true;
+                        summary = format!(
+                            "Local approval ({}): PASS ({} files verified)",
+                            opts.verify,
+                            report.files.len()
+                        );
+                    } else {
+                        ok = false;
+                        summary = format!(
+                            "Local approval ({}): FAIL ({} change(s) detected)",
+                            opts.verify,
+                            diff.changes.len()
+                        );
+                        for c in &diff.changes {
+                            match c {
+                                FileChange::Added(p) => details.push(format!("  + NEW      {p}")),
+                                FileChange::Modified(p) => {
+                                    details.push(format!("  ~ MODIFIED {p}"))
+                                }
+                                FileChange::Removed(p) => details.push(format!("  - REMOVED  {p}")),
+                            }
                         }
                     }
                 }
@@ -591,7 +627,10 @@ fn real_main() -> Result<ExitCode> {
             let mut store: ApprovalStore = serde_json::from_slice(&bytes)?;
             let removed = store::prune_missing_repos(&mut store);
             if removed.is_empty() {
-                println!("No stale repository entries found in {}", store_path.display());
+                println!(
+                    "No stale repository entries found in {}",
+                    store_path.display()
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             for p in &removed {
@@ -827,5 +866,59 @@ mod tests {
             PathBuf::from("/tmp/cursor-ws")
         );
         assert_eq!(extract_hook_repo_path(&Value::Null), PathBuf::from("."));
+    }
+
+    #[test]
+    fn evaluate_check_inherits_approved_ancestor_and_still_detects_root_tamper() {
+        let repo = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_path = store_dir.path().join("approved.json");
+        let root = fs::canonicalize(repo.path()).unwrap();
+        let deep = root.join("infra/ansible/roles/k8s/helm");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(root.join("CLAUDE.md"), "# Safe root rules\n").unwrap();
+
+        let scan = scan_repo(&root).unwrap();
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            scan.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: now_unix(),
+                sign_mode: SignMode::Unsigned,
+                files: scan.files,
+            },
+        );
+        save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
+
+        let slab_cfg = SlabConfig {
+            slab_bin: PathBuf::from("slab"),
+            peer: Vec::new(),
+        };
+        let opts = CheckOpts {
+            path: &deep,
+            store_path: &store_path,
+            verify: SignMode::Unsigned,
+            allowed_signers: None,
+            principal: None,
+            policy_feed: None,
+            min_seq: None,
+            record: false,
+            wallet: None,
+            quiet: true,
+            slab_cfg: &slab_cfg,
+        };
+
+        // Deep clean subdir passes via approved ancestor.
+        let outcome = evaluate_check(&opts).unwrap();
+        assert!(outcome.ok, "expected PASS, got: {}", outcome.summary);
+
+        // Tampering with root CLAUDE.md is still caught when checked from deep subdir.
+        fs::write(root.join("CLAUDE.md"), "# Tampered!\n").unwrap();
+        let tampered = evaluate_check(&opts).unwrap();
+        assert!(!tampered.ok);
+        assert!(tampered.summary.contains("1 change(s) detected"));
     }
 }

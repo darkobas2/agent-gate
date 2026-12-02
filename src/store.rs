@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::scanner::ScanReport;
+use crate::scanner::{ScanReport, scan_repo};
 
 const SSH_NAMESPACE: &str = "agent-gate";
 
@@ -250,6 +250,90 @@ pub fn diff_against_approval(report: &ScanReport, approved: &RepoApproval) -> Di
     DiffResult { changes }
 }
 
+/// Result of resolving an approved repository root for a given canonicalized directory.
+#[derive(Debug)]
+pub enum ApprovedRoot<'a> {
+    /// Exact match or clean subdirectory inheriting an approved ancestor.
+    Approved {
+        root: PathBuf,
+        approval: &'a RepoApproval,
+    },
+    /// A nested `.git` boundary sits between `cwd` and the approved ancestor.
+    NestedGitRepo {
+        nested_root: PathBuf,
+        ancestor: PathBuf,
+    },
+    /// A subdirectory strictly below the approved ancestor has its own unapproved agent config(s).
+    SubdirHasConfigs {
+        subdir: PathBuf,
+        ancestor: PathBuf,
+        files: Vec<String>,
+    },
+    /// Neither `cwd` nor any ancestor is in the approval store.
+    NotApproved,
+}
+
+/// Resolve the approved repository root for `canon_cwd`.
+///
+/// If `canon_cwd` itself is approved, returns it directly. Otherwise walks up ancestors
+/// to find the nearest approved directory, refusing to inherit across a nested `.git`
+/// boundary (separate repo/submodule/worktree) or past any intermediate directory that
+/// contains its own unapproved agent config files.
+pub fn resolve_approved_root<'a>(
+    canon_cwd: &Path,
+    store: &'a ApprovalStore,
+) -> Result<ApprovedRoot<'a>> {
+    let cwd_key = canon_cwd.to_string_lossy();
+    if let Some(approval) = store.repos.get(cwd_key.as_ref()) {
+        return Ok(ApprovedRoot::Approved {
+            root: canon_cwd.to_path_buf(),
+            approval,
+        });
+    }
+
+    let mut traversed: Vec<&Path> = vec![canon_cwd];
+    let mut found: Option<(&Path, &'a RepoApproval)> = None;
+    for ancestor in canon_cwd.ancestors().skip(1) {
+        let key = ancestor.to_string_lossy();
+        if let Some(approval) = store.repos.get(key.as_ref()) {
+            found = Some((ancestor, approval));
+            break;
+        }
+        traversed.push(ancestor);
+    }
+
+    let Some((ancestor, approval)) = found else {
+        return Ok(ApprovedRoot::NotApproved);
+    };
+
+    for dir in traversed {
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return Ok(ApprovedRoot::NestedGitRepo {
+                nested_root: dir.to_path_buf(),
+                ancestor: ancestor.to_path_buf(),
+            });
+        }
+        let sub_report = scan_repo(dir)?;
+        if !sub_report.files.is_empty() || !sub_report.findings.is_empty() {
+            let files: Vec<String> = if !sub_report.files.is_empty() {
+                sub_report.files.keys().cloned().collect()
+            } else {
+                sub_report.findings.iter().map(|f| f.file.clone()).collect()
+            };
+            return Ok(ApprovedRoot::SubdirHasConfigs {
+                subdir: dir.to_path_buf(),
+                ancestor: ancestor.to_path_buf(),
+                files,
+            });
+        }
+    }
+
+    Ok(ApprovedRoot::Approved {
+        root: ancestor.to_path_buf(),
+        approval,
+    })
+}
+
 /// Remove entries from `store.repos` whose directory no longer exists on disk.
 /// Returns the sorted list of removed repo paths.
 pub fn prune_missing_repos(store: &mut ApprovalStore) -> Vec<String> {
@@ -330,5 +414,148 @@ mod tests {
         assert_eq!(pruned, vec![missing_path]);
         assert!(store.repos.contains_key(&existing_path));
         assert_eq!(store.repos.len(), 1);
+    }
+
+    #[test]
+    fn resolve_approved_root_inherits_clean_subdir() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(repo.path()).unwrap();
+        fs::write(root.join("CLAUDE.md"), "# Safe\n").unwrap();
+        let deep = root.join("infra/ansible/roles/k8s/helm");
+        fs::create_dir_all(&deep).unwrap();
+
+        let scan = scan_repo(&root).unwrap();
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            scan.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: 1,
+                sign_mode: SignMode::Unsigned,
+                files: scan.files.clone(),
+            },
+        );
+
+        match resolve_approved_root(&deep, &store).unwrap() {
+            ApprovedRoot::Approved { root: resolved, .. } => assert_eq!(resolved, root),
+            other => panic!("expected Approved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_approved_root_blocks_nested_git_repo_and_submodule() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(repo.path()).unwrap();
+        let nested_dir = root.join("nested-repo");
+        let nested_sub = nested_dir.join("src");
+        fs::create_dir_all(nested_dir.join(".git")).unwrap();
+        fs::create_dir_all(&nested_sub).unwrap();
+
+        let submodule = root.join("submod");
+        let submod_sub = submodule.join("pkg");
+        fs::create_dir_all(&submod_sub).unwrap();
+        fs::write(submodule.join(".git"), "gitdir: ../.git/modules/submod\n").unwrap();
+
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            root.to_string_lossy().to_string(),
+            RepoApproval {
+                approved_at_unix: 1,
+                sign_mode: SignMode::Unsigned,
+                files: BTreeMap::new(),
+            },
+        );
+
+        match resolve_approved_root(&nested_sub, &store).unwrap() {
+            ApprovedRoot::NestedGitRepo {
+                nested_root,
+                ancestor,
+            } => {
+                assert_eq!(nested_root, nested_dir);
+                assert_eq!(ancestor, root);
+            }
+            other => panic!("expected NestedGitRepo for .git dir, got {other:?}"),
+        }
+
+        match resolve_approved_root(&submod_sub, &store).unwrap() {
+            ApprovedRoot::NestedGitRepo {
+                nested_root,
+                ancestor,
+            } => {
+                assert_eq!(nested_root, submodule);
+                assert_eq!(ancestor, root);
+            }
+            other => panic!("expected NestedGitRepo for .git file, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_approved_root_blocks_unapproved_subdir_configs_until_approved() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(repo.path()).unwrap();
+        let pkg = root.join("packages/app");
+        let deep = pkg.join("src/components");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(pkg.join("CLAUDE.md"), "# Subdir rules\n").unwrap();
+
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            root.to_string_lossy().to_string(),
+            RepoApproval {
+                approved_at_unix: 1,
+                sign_mode: SignMode::Unsigned,
+                files: BTreeMap::new(),
+            },
+        );
+
+        match resolve_approved_root(&deep, &store).unwrap() {
+            ApprovedRoot::SubdirHasConfigs {
+                subdir,
+                ancestor,
+                files,
+            } => {
+                assert_eq!(subdir, pkg);
+                assert_eq!(ancestor, root);
+                assert_eq!(files, vec!["CLAUDE.md".to_string()]);
+            }
+            other => panic!("expected SubdirHasConfigs, got {other:?}"),
+        }
+
+        // Once the subdir itself is approved, its children inherit it cleanly.
+        let pkg_scan = scan_repo(&pkg).unwrap();
+        store.repos.insert(
+            pkg_scan.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: 2,
+                sign_mode: SignMode::Unsigned,
+                files: pkg_scan.files,
+            },
+        );
+        match resolve_approved_root(&deep, &store).unwrap() {
+            ApprovedRoot::Approved { root: resolved, .. } => assert_eq!(resolved, pkg),
+            other => panic!("expected Approved after approving subdir, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_approved_root_returns_not_approved_outside_any_approved_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        let store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_approved_root(&canon, &store).unwrap(),
+            ApprovedRoot::NotApproved
+        ));
     }
 }
