@@ -57,6 +57,24 @@ enum Cmd {
         /// Emit JSON output
         #[arg(long)]
         json: bool,
+        /// CI / PR gate mode: exit non-zero if HIGH findings or repo hooks are present
+        #[arg(long)]
+        ci: bool,
+    },
+    /// Remove stale/deleted repository & worktree paths from the approval store and re-sign it
+    Prune {
+        /// How to re-sign the local approval store (default: gpg)
+        #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
+        sign: SignMode,
+        /// GPG key ID / fingerprint for `--sign gpg`
+        #[arg(long)]
+        gpg_key: Option<String>,
+        /// SSH private key path for `--sign ssh`
+        #[arg(long)]
+        ssh_key: Option<PathBuf>,
+        /// Show stale entries without modifying or re-signing the store
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Approve the current repository's agent config hashes in the local store
     Approve {
@@ -532,13 +550,73 @@ fn real_main() -> Result<ExitCode> {
     };
 
     match cli.command {
-        Cmd::Scan { path, json } => {
+        Cmd::Scan { path, json, ci } => {
             let report = scan_repo(&path)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_scan(&report);
             }
+            if ci {
+                let high = report.high_count();
+                if high > 0 || report.has_hooks {
+                    if std::env::var("GITHUB_ACTIONS").is_ok() {
+                        for f in &report.findings {
+                            println!(
+                                "::error file={}::agent-gate [{}] {}: {}",
+                                f.file, f.severity, f.rule, f.message
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "agent-gate CI check FAILED: {} HIGH finding(s), has_hooks={}",
+                        high, report.has_hooks
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Prune {
+            sign,
+            gpg_key,
+            ssh_key,
+            dry_run,
+        } => {
+            if !store_path.exists() {
+                println!("No approval store at {}", store_path.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let bytes = fs::read(&store_path)?;
+            let mut store: ApprovalStore = serde_json::from_slice(&bytes)?;
+            let removed = store::prune_missing_repos(&mut store);
+            if removed.is_empty() {
+                println!("No stale repository entries found in {}", store_path.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for p in &removed {
+                println!("  pruned: {p}");
+            }
+            if dry_run {
+                println!(
+                    "Dry-run: would prune {} stale entry/entries from {}",
+                    removed.len(),
+                    store_path.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            save_and_sign(
+                &store_path,
+                &store,
+                sign,
+                gpg_key.as_deref(),
+                ssh_key.as_deref(),
+            )?;
+            println!(
+                "Pruned {} stale entry/entries and re-signed {} (mode: {sign})",
+                removed.len(),
+                store_path.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Approve {

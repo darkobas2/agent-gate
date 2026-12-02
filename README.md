@@ -15,6 +15,9 @@ Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**,
 # 1. Inspect a repo's agent config without approving anything
 agent-gate scan /path/to/repo
 
+# CI / PR check mode (exits non-zero on HIGH findings or repo hooks; emits GitHub Actions annotations)
+agent-gate scan /path/to/repo --ci
+
 # 2. Approve the current config hashes (default: GPG detached signature)
 agent-gate approve /path/to/repo --sign gpg
 
@@ -26,6 +29,10 @@ agent-gate approve /path/to/repo --sign unsigned
 
 # 3. Gate an agent session (only launches if config matches signed approvals)
 agent-gate run /path/to/repo --verify gpg -- claude
+
+# 4. Drop stale/deleted repo & worktree entries from approved.json
+agent-gate prune --dry-run
+agent-gate prune --sign gpg
 ```
 
 ## Harness plugins (Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode)
@@ -43,7 +50,7 @@ agent-gate install opencode  # installs plugin (session.created + tool.execute.b
 - **Mid-session tamper protection:** `PreToolUse` (Claude Code & Antigravity via `agent-gate hook <claude|agy>`) and `tool.execute.before` (OpenCode via `agent-gate check --quiet`) re-verify config hashes before every tool call — silently on pass, blocking immediately if an agent config file is modified, added, or removed mid-session (e.g., via `git pull` or a write tool).
 - Ready-to-use plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
 
-- **Pins the runtime guard:** when [`agent-taint`](https://github.com/darkobas2/agent-taint) is on `PATH` at `approve`, its binary hash, its Claude Code hook commands and its Antigravity/OpenCode plugin files are recorded in the signed store. Every later `check`/hook fails if any of them changed or disappeared, so switching agent-taint off stops the next tool call (and agent-taint, in turn, asks before anything edits agent-gate's config). Re-run `approve` after upgrading agent-taint.
+- **Pins the runtime guard:** when [`agent-taint`](https://github.com/darkobas2/agent-taint) is on `PATH` at `approve`, its binary hash, its Claude Code hook commands, Cursor (`~/.cursor/hooks.json`), VS Code / Copilot (`~/.copilot/hooks/agent-taint.json`), and Antigravity/OpenCode plugin files are recorded in the signed store. Every later `check`/hook fails if any of them changed or disappeared, so switching agent-taint off stops the next tool call (and agent-taint, in turn, asks before anything edits agent-gate's config). Re-run `approve` after upgrading agent-taint.
 
 > For the strongest guarantee (blocking before the host reads any repo files), wrap launches with `agent-gate run -- <claude|agy|opencode>`.
 

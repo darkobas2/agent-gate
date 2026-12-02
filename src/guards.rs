@@ -77,6 +77,8 @@ pub fn snapshot(home: &Path) -> GuardSnapshot {
     let plugin_files = [
         home.join(".gemini/config/plugins/agent-taint/hooks.json"),
         home.join(".config/opencode/plugins/agent-taint.ts"),
+        home.join(".cursor/hooks.json"),
+        home.join(".copilot/hooks/agent-taint.json"),
     ]
     .into_iter()
     .filter_map(|p| hash_file(&p).map(|h| (p.display().to_string(), h)))
@@ -144,5 +146,38 @@ mod tests {
         let mut now = snapshot(home);
         now.binary = approved.binary.clone();
         assert!(diff(&approved, &now)[0].contains("hook removed"));
+    }
+
+    #[test]
+    fn pins_cursor_and_vscode_hook_files_and_detects_tamper() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let home = dir.path();
+        fs::create_dir_all(home.join(".cursor")).expect("mkdir");
+        fs::create_dir_all(home.join(".copilot/hooks")).expect("mkdir");
+        let cursor_hooks = home.join(".cursor/hooks.json");
+        let vscode_hooks = home.join(".copilot/hooks/agent-taint.json");
+        fs::write(&cursor_hooks, r#"{"hooks":{}}"#).expect("write");
+        fs::write(&vscode_hooks, r#"{"hooks":{}}"#).expect("write");
+
+        let approved = snapshot(home);
+        assert!(
+            approved
+                .plugin_files
+                .contains_key(&cursor_hooks.display().to_string())
+        );
+        assert!(
+            approved
+                .plugin_files
+                .contains_key(&vscode_hooks.display().to_string())
+        );
+
+        fs::write(&cursor_hooks, r#"{"hooks":{"tampered":true}}"#).expect("write");
+        fs::remove_file(&vscode_hooks).expect("rm");
+
+        let now = snapshot(home);
+        let diffs = diff(&approved, &now);
+        assert_eq!(diffs.len(), 2);
+        assert!(diffs.iter().any(|d| d.contains("plugin file changed")));
+        assert!(diffs.iter().any(|d| d.contains("plugin file removed")));
     }
 }
