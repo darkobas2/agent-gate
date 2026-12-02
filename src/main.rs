@@ -4,8 +4,9 @@ mod scanner;
 mod slab_backend;
 mod store;
 
-use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -75,6 +76,18 @@ enum Cmd {
         /// Show stale entries without modifying or re-signing the store
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Re-pin the installed agent-taint binary & hooks in the approval store (e.g. after upgrading agent-taint)
+    RefreshGuards {
+        /// How to re-sign the local approval store (default: gpg)
+        #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
+        sign: SignMode,
+        /// GPG key ID / fingerprint for `--sign gpg`
+        #[arg(long)]
+        gpg_key: Option<String>,
+        /// SSH private key path for `--sign ssh`
+        #[arg(long)]
+        ssh_key: Option<PathBuf>,
     },
     /// Approve the current repository's agent config hashes in the local store
     Approve {
@@ -177,6 +190,9 @@ enum Cmd {
         /// [experimental] Minimum acceptable feed sequence number (rollback protection)
         #[arg(long)]
         min_seq: Option<u64>,
+        /// Audit/learn mode: log would-be blocks to audit.jsonl without blocking tool calls
+        #[arg(long, env = "AGENT_GATE_AUDIT")]
+        audit: bool,
     },
     /// Install user-level plugin/hook for Claude Code, Antigravity (agy), or OpenCode
     Install {
@@ -186,6 +202,9 @@ enum Cmd {
         /// Verification mode the hook will enforce (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Install hook in audit/learn mode (logs would-be blocks without blocking)
+        #[arg(long)]
+        audit: bool,
     },
     /// [experimental] Manage Slab-backed policy feeds
     Slab {
@@ -357,7 +376,7 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
                 if let Some(changed) = guard_changes(&store) {
                     ok = false;
                     summary = format!(
-                        "Runtime guard: FAIL ({} change(s) to agent-taint since approval)",
+                        "Runtime guard: FAIL ({} change(s) to agent-taint since approval; run `agent-gate refresh-guards` after upgrading)",
                         changed.len()
                     );
                     details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
@@ -467,7 +486,34 @@ fn extract_hook_repo_path(payload: &Value) -> PathBuf {
     PathBuf::from(".")
 }
 
-fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>) -> ExitCode {
+fn append_gate_audit(store_path: &Path, harness: HookHarness, path: &Path, msg: &str) {
+    let audit_path = store_path
+        .parent()
+        .map(|p| p.join("audit.jsonl"))
+        .unwrap_or_else(|| PathBuf::from("audit.jsonl"));
+    if let Some(parent) = audit_path.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let entry = json!({
+        "ts_unix": now_unix(),
+        "harness": format!("{harness:?}").to_lowercase(),
+        "path": path.to_string_lossy(),
+        "audit_only": true,
+        "message": msg,
+    });
+    if let Ok(line) = serde_json::to_string(&entry)
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&audit_path)
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = fs::set_permissions(&audit_path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode {
     let payload = read_hook_payload();
     let repo_path = extract_hook_repo_path(&payload);
     let check_opts = CheckOpts {
@@ -484,7 +530,7 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>) -> ExitCode {
         slab_cfg: opts.slab_cfg,
     };
 
-    let failure_msg: Option<String> = match evaluate_check(&check_opts) {
+    let mut failure_msg: Option<String> = match evaluate_check(&check_opts) {
         Ok(outcome) if outcome.ok => None,
         Ok(outcome) => {
             let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
@@ -496,6 +542,10 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>) -> ExitCode {
         }
         Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
     };
+
+    if audit && let Some(msg) = failure_msg.take() {
+        append_gate_audit(opts.store_path, harness, &repo_path, &msg);
+    }
 
     match harness {
         HookHarness::Claude => match failure_msg {
@@ -658,6 +708,44 @@ fn real_main() -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::RefreshGuards {
+            sign,
+            gpg_key,
+            ssh_key,
+        } => {
+            if !store_path.exists() {
+                bail!(
+                    "no approval store at {} (run `agent-gate approve` in a repo first)",
+                    store_path.display()
+                );
+            }
+            let bytes = fs::read(&store_path)?;
+            let mut store: ApprovalStore = serde_json::from_slice(&bytes)?;
+            let guard = guards::snapshot(&install::home_dir()?);
+            if !guard.is_installed() {
+                bail!(
+                    "agent-taint is not on PATH; install it before running `agent-gate refresh-guards`"
+                );
+            }
+            println!(
+                "Re-pinning agent-taint: binary and {} Claude Code hook(s), {} plugin file(s)",
+                guard.claude_hooks.len(),
+                guard.plugin_files.len()
+            );
+            store.guards = Some(guard);
+            save_and_sign(
+                &store_path,
+                &store,
+                sign,
+                gpg_key.as_deref(),
+                ssh_key.as_deref(),
+            )?;
+            println!(
+                "Refreshed runtime guard pins and re-signed {} (mode: {sign})",
+                store_path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Approve {
             path,
             sign,
@@ -800,6 +888,7 @@ fn real_main() -> Result<ExitCode> {
             principal,
             policy_feed,
             min_seq,
+            audit,
         } => Ok(run_hook(
             harness,
             &CheckOpts {
@@ -815,9 +904,14 @@ fn real_main() -> Result<ExitCode> {
                 quiet: true,
                 slab_cfg: &slab_cfg,
             },
+            audit,
         )),
-        Cmd::Install { harness, verify } => {
-            install_harness(harness, verify)?;
+        Cmd::Install {
+            harness,
+            verify,
+            audit,
+        } => {
+            install_harness(harness, verify, audit)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Slab { sub } => match sub {
