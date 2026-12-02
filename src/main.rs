@@ -265,6 +265,34 @@ fn print_scan(report: &ScanReport) {
             println!("  [{}] {} ({}): {}", f.severity, f.file, f.rule, f.message);
         }
     }
+    if !report.skills.is_empty() {
+        println!("Skill profiles ({}):", report.skills.len());
+        for s in &report.skills {
+            let caps = if s.capabilities.is_empty() {
+                "read-only".to_string()
+            } else {
+                s.capabilities.join(", ")
+            };
+            let mut extras = Vec::new();
+            if !s.clis.is_empty() {
+                extras.push(format!("clis: {}", s.clis.join(", ")));
+            }
+            if !s.hosts.is_empty() {
+                extras.push(format!("hosts: {}", s.hosts.join(", ")));
+            }
+            if extras.is_empty() {
+                println!("  [{:<6}] {}  caps: {}", s.risk, s.name, caps);
+            } else {
+                println!(
+                    "  [{:<6}] {}  caps: {}  ({})",
+                    s.risk,
+                    s.name,
+                    caps,
+                    extras.join("; ")
+                );
+            }
+        }
+    }
 }
 
 struct CheckOpts<'a> {
