@@ -91,12 +91,28 @@ pub fn snapshot(home: &Path) -> GuardSnapshot {
 }
 
 /// What changed from the approved guard to `now`; empty when it matches.
+#[cfg(test)]
 pub fn diff(approved: &GuardSnapshot, now: &GuardSnapshot) -> Vec<String> {
+    diff_with_allowlist(approved, now, &[])
+}
+
+/// Like `diff`, but also permits `now.binary` if its BLAKE3 hash is in `allowed_binary_hashes`
+/// (so MDM/fleet upgrades of `agent-taint` don't lock out active sessions).
+pub fn diff_with_allowlist(
+    approved: &GuardSnapshot,
+    now: &GuardSnapshot,
+    allowed_binary_hashes: &[String],
+) -> Vec<String> {
     let mut out = Vec::new();
     match (&approved.binary, &now.binary) {
         (Some(_), None) => out.push(format!("{GUARD_BIN} binary no longer on PATH")),
         (Some((ap, ah)), Some((np, nh))) if ap != np || ah != nh => {
-            out.push(format!("{GUARD_BIN} binary changed ({np})"))
+            let preapproved = allowed_binary_hashes
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(nh));
+            if !preapproved {
+                out.push(format!("{GUARD_BIN} binary changed ({np})"));
+            }
         }
         _ => {}
     }
@@ -179,5 +195,45 @@ mod tests {
         assert_eq!(diffs.len(), 2);
         assert!(diffs.iter().any(|d| d.contains("plugin file changed")));
         assert!(diffs.iter().any(|d| d.contains("plugin file removed")));
+    }
+
+    #[test]
+    fn diff_with_allowlist_permits_preapproved_upgrade_hash_and_blocks_unknown() {
+        let approved = GuardSnapshot {
+            binary: Some(("/usr/local/bin/agent-taint".into(), "aa".repeat(32))),
+            claude_hooks: vec!["PreToolUse: agent-taint hook claude pre".into()],
+            ..Default::default()
+        };
+
+        let upgrade_hash = "bb".repeat(32);
+        let mut now = approved.clone();
+        now.binary = Some(("/opt/bin/agent-taint".into(), upgrade_hash.clone()));
+
+        // Without allowlist, changed binary is blocked
+        assert_eq!(diff(&approved, &now).len(), 1);
+
+        // With pre-approved hash (case-insensitive), upgrade is allowed
+        assert!(
+            diff_with_allowlist(&approved, &now, &[upgrade_hash.to_ascii_uppercase()]).is_empty()
+        );
+
+        // Unknown tampered hash is still blocked
+        now.binary = Some(("/usr/local/bin/agent-taint".into(), "cc".repeat(32)));
+        assert_eq!(
+            diff_with_allowlist(&approved, &now, std::slice::from_ref(&upgrade_hash)).len(),
+            1
+        );
+
+        // Missing binary is still blocked
+        now.binary = None;
+        assert!(
+            diff_with_allowlist(&approved, &now, std::slice::from_ref(&upgrade_hash))[0]
+                .contains("no longer on PATH")
+        );
+
+        // Hook tampering is still blocked even when binary hash is allowlisted
+        now.binary = Some(("/usr/local/bin/agent-taint".into(), upgrade_hash.clone()));
+        now.claude_hooks.clear();
+        assert!(diff_with_allowlist(&approved, &now, &[upgrade_hash])[0].contains("hook removed"));
     }
 }
