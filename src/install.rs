@@ -36,8 +36,21 @@ fn ensure_claude_event(
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
 
-    if arr.iter().any(|v| v.to_string().contains("agent-gate ")) {
-        return Ok(false);
+    for entry in arr.iter_mut() {
+        if let Some(sub_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+            for h in sub_hooks.iter_mut() {
+                if h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("agent-gate "))
+                {
+                    if h.get("command").and_then(Value::as_str) != Some(cmd) {
+                        h["command"] = json!(cmd);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
     }
 
     arr.push(json!({
@@ -52,8 +65,9 @@ fn ensure_claude_event(
     Ok(true)
 }
 
-pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
+pub fn install_harness(harness: Harness, verify: SignMode, audit: bool) -> Result<()> {
     let home = home_dir()?;
+    let audit_flag = if audit { " --audit" } else { "" };
 
     match harness {
         Harness::Claude => {
@@ -68,7 +82,7 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 json!({})
             };
 
-            let cmd = format!("agent-gate hook claude --verify {verify}");
+            let cmd = format!("agent-gate hook claude --verify {verify}{audit_flag}");
             let hooks = doc
                 .as_object_mut()
                 .context("~/.claude/settings.json must be a JSON object")?
@@ -101,7 +115,7 @@ pub fn install_harness(harness: Harness, verify: SignMode) -> Result<()> {
                 .join("agent-gate");
             fs::create_dir_all(&dir)?;
 
-            let cmd = format!("agent-gate hook agy --verify {verify}");
+            let cmd = format!("agent-gate hook agy --verify {verify}{audit_flag}");
             let plugin_json = json!({
                 "name": "agent-gate",
                 "description": "Pre-session and mid-session supply-chain gate for repository agent configs"
@@ -233,7 +247,7 @@ export default {{
                 .as_array_mut()
                 .context("hooks.preToolUse must be a JSON array")?;
 
-            let cmd = format!("agent-gate hook cursor --verify {verify}");
+            let cmd = format!("agent-gate hook cursor --verify {verify}{audit_flag}");
             let mut updated = false;
             let mut found = false;
             for item in arr.iter_mut() {
@@ -275,7 +289,7 @@ export default {{
             let dir = home.join(".copilot").join("hooks");
             fs::create_dir_all(&dir)?;
             let hooks_path = dir.join("agent-gate.json");
-            let cmd = format!("agent-gate hook vscode --verify {verify}");
+            let cmd = format!("agent-gate hook vscode --verify {verify}{audit_flag}");
             let doc = json!({
                 "version": 1,
                 "hooks": {
