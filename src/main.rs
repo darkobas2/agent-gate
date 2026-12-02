@@ -744,6 +744,10 @@ mod tests {
             extract_hook_repo_path(&json!({ "workspacePaths": ["/tmp/b"] })),
             PathBuf::from("/tmp/b")
         );
+        assert_eq!(
+            extract_hook_repo_path(&json!({ "workspace_roots": ["/tmp/cursor-ws"] })),
+            PathBuf::from("/tmp/cursor-ws")
+        );
         assert_eq!(extract_hook_repo_path(&Value::Null), PathBuf::from("."));
     }
 }
