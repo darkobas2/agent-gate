@@ -45,6 +45,9 @@ pub struct ApprovalStore {
     /// agent-taint as approved, re-checked on every check (none: not installed at the last approve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guards: Option<crate::guards::GuardSnapshot>,
+    /// Pre-approved BLAKE3 hashes for upcoming agent-taint upgrades (fleet/MDM safe rollouts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_guard_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
