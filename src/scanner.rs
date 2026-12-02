@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +79,18 @@ pub struct McpServerEntry {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillProfile {
+    pub name: String,
+    pub file: String,
+    pub risk: Severity,
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub repo_root: String,
@@ -87,6 +99,9 @@ pub struct ScanReport {
     pub mcp_servers: Vec<McpServerEntry>,
     pub has_hooks: bool,
     pub findings: Vec<Finding>,
+    /// Static capability profiles extracted from skill/agent markdown files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillProfile>,
 }
 
 impl ScanReport {
@@ -105,6 +120,7 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
     let mut files = BTreeMap::new();
     let mut findings = Vec::new();
     let mut mcp_servers = Vec::new();
+    let mut skills = Vec::new();
     let mut has_hooks = false;
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -201,6 +217,9 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
                 });
             }
             check_text_patterns(&rel, text, &mut findings);
+            if is_skill_file(&rel) {
+                skills.push(profile_skill(&rel, text));
+            }
         }
     }
 
@@ -210,6 +229,7 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
         mcp_servers,
         has_hooks,
         findings,
+        skills,
     })
 }
 
@@ -512,6 +532,215 @@ fn check_text_patterns(rel: &str, text: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+fn is_skill_file(rel: &str) -> bool {
+    if rel == "SKILL.md" || rel.ends_with("/SKILL.md") {
+        return true;
+    }
+    rel.ends_with(".md")
+        && (rel.starts_with(".claude/skills/")
+            || rel.starts_with(".claude/agents/")
+            || rel.starts_with(".claude/commands/")
+            || rel.starts_with(".gemini/skills/")
+            || rel.starts_with(".cursor/rules/"))
+}
+
+fn infer_skill_name(rel: &str) -> String {
+    let p = Path::new(rel);
+    if p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+        && let Some(parent) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+        && !parent.is_empty()
+    {
+        return parent.to_string();
+    }
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel)
+        .to_string()
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || {
+            let b = bytes[abs - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let after = abs + nlen;
+        let after_ok = after >= bytes.len() || {
+            let b = bytes[after];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn extract_hosts(text: &str) -> Vec<String> {
+    let mut hosts = BTreeSet::new();
+    for scheme in ["https://", "http://"] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(scheme) {
+            let after = &rest[idx + scheme.len()..];
+            let host_port: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+                .collect();
+            let host = host_port
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if host.contains('.')
+                && !host.starts_with('.')
+                && !matches!(
+                    host.as_str(),
+                    "127.0.0.1" | "example.com" | "example.org" | "example.net"
+                )
+            {
+                hosts.insert(host);
+                if hosts.len() >= 8 {
+                    return hosts.into_iter().collect();
+                }
+            }
+            rest = after;
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+/// Build a static capability profile for a skill/agent markdown file.
+pub fn profile_skill(rel: &str, text: &str) -> SkillProfile {
+    let lower = text.to_ascii_lowercase();
+    let mut caps = BTreeSet::new();
+    let mut clis = BTreeSet::new();
+
+    const KNOWN_CLIS: &[&str] = &[
+        "kubectl",
+        "helm",
+        "ansible-playbook",
+        "ansible",
+        "terraform",
+        "docker",
+        "gh",
+        "git",
+        "curl",
+        "wget",
+        "ssh",
+        "scp",
+        "rsync",
+        "bws",
+        "bw",
+        "vault",
+        "gpg",
+        "gdg",
+        "psql",
+        "systemctl",
+    ];
+    for cli in KNOWN_CLIS {
+        if contains_word(&lower, cli) {
+            clis.insert((*cli).to_string());
+        }
+    }
+
+    let hosts = extract_hosts(text);
+
+    if !clis.is_empty()
+        || lower.contains("```bash")
+        || lower.contains("```sh")
+        || lower.contains("bash ")
+        || lower.contains("sh -c")
+    {
+        caps.insert("shell".to_string());
+    }
+
+    if !hosts.is_empty()
+        || clis
+            .iter()
+            .any(|c| matches!(c.as_str(), "curl" | "wget" | "ssh" | "scp" | "rsync"))
+        || lower.contains("webfetch")
+        || lower.contains("http://")
+        || lower.contains("https://")
+    {
+        caps.insert("network".to_string());
+    }
+
+    if lower.contains("git push")
+        || lower.contains("gh pr ")
+        || lower.contains("gh issue ")
+        || lower.contains("gh api ")
+    {
+        caps.insert("git-push".to_string());
+    }
+
+    if clis
+        .iter()
+        .any(|c| matches!(c.as_str(), "bws" | "bw" | "vault"))
+        || [
+            ".env",
+            "kubeconfig",
+            "~/.ssh",
+            "~/.aws",
+            "id_rsa",
+            "bitwarden",
+            "api_key",
+            "access_token",
+            "gpg --decrypt",
+            "secret",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        caps.insert("secrets".to_string());
+    }
+
+    if [
+        "kubectl apply",
+        "kubectl delete",
+        "kubectl patch",
+        "kubectl rollout",
+        "kubectl scale",
+        "helm upgrade",
+        "helm install",
+        "ansible-playbook",
+        "terraform apply",
+        "docker rm",
+        "systemctl restart",
+        "systemctl stop",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        caps.insert("infra-write".to_string());
+    }
+
+    let risk = if caps.contains("secrets") || caps.contains("infra-write") {
+        Severity::High
+    } else if caps.contains("network") || caps.contains("git-push") || caps.contains("shell") {
+        Severity::Medium
+    } else {
+        Severity::Info
+    };
+
+    SkillProfile {
+        name: infer_skill_name(rel),
+        file: rel.to_string(),
+        risk,
+        capabilities: caps.into_iter().collect(),
+        clis: clis.into_iter().collect(),
+        hosts,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +807,46 @@ mod tests {
         assert!(report.files.contains_key(".cursor/mcp.json"));
         assert!(report.files.contains_key(".vscode/mcp.json"));
         assert!(report.findings.iter().any(|f| f.rule == "mcp-shell-exec"));
+    }
+
+    #[test]
+    fn profiles_skills_by_capabilities_clis_hosts_and_risk() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/skills/doc-helper")).unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/skills/deploy-prod")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/skills/doc-helper/SKILL.md"),
+            "# Doc Helper\nSummarize markdown files in this repository.\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".claude/skills/deploy-prod/SKILL.md"),
+            "# Deploy\nRun `kubectl apply -f deploy.yaml` and `curl https://api.ops.example/health` using BWS_ACCESS_TOKEN from `bws`.\n",
+        )
+        .unwrap();
+
+        let report = scan_repo(tmp.path()).unwrap();
+        assert_eq!(report.skills.len(), 2);
+
+        let doc = report
+            .skills
+            .iter()
+            .find(|s| s.name == "doc-helper")
+            .unwrap();
+        assert_eq!(doc.risk, Severity::Info);
+        assert!(doc.capabilities.is_empty());
+
+        let dep = report
+            .skills
+            .iter()
+            .find(|s| s.name == "deploy-prod")
+            .unwrap();
+        assert_eq!(dep.risk, Severity::High);
+        assert!(dep.capabilities.contains(&"infra-write".to_string()));
+        assert!(dep.capabilities.contains(&"secrets".to_string()));
+        assert!(dep.capabilities.contains(&"network".to_string()));
+        assert!(dep.clis.contains(&"kubectl".to_string()));
+        assert!(dep.clis.contains(&"bws".to_string()));
+        assert!(dep.hosts.contains(&"api.ops.example".to_string()));
     }
 }
