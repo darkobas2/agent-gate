@@ -93,6 +93,77 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+fn gnupg_home() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("GNUPGHOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".gnupg"))
+}
+
+/// Verify a detached GPG signature without touching `gpg-agent`, `scdaemon` / smartcards,
+/// or `~/.gnupg` lockfiles.
+///
+/// Prefers `gpgv` when a file-based public keyring (`pubring.kbx` / `pubring.gpg`) is
+/// present and GnuPG's SQLite `keyboxd` (`public-keys.d/pubring.db`) is not in use.
+/// Falls back to `gpg --batch --no-autostart --lock-never --no-auto-key-retrieve --verify`.
+fn verify_gpg_signature(sig: &Path, store_path: &Path) -> Result<()> {
+    if let Some(home) = gnupg_home() {
+        let uses_keyboxd = home.join("public-keys.d").join("pubring.db").exists();
+        if !uses_keyboxd {
+            let keyrings: Vec<PathBuf> = ["pubring.kbx", "pubring.gpg"]
+                .iter()
+                .map(|f| home.join(f))
+                .filter(|p| p.exists())
+                .collect();
+            if !keyrings.is_empty() {
+                let mut cmd = Command::new("gpgv");
+                for kr in &keyrings {
+                    cmd.arg("--keyring").arg(kr);
+                }
+                cmd.arg(sig).arg(store_path);
+                match cmd.output() {
+                    Ok(out) if out.status.success() => return Ok(()),
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        bail!(
+                            "GPG signature verification FAILED for {}:\n{err}",
+                            store_path.display()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("failed to execute `gpgv`"),
+                }
+            }
+        }
+    }
+
+    let out = Command::new("gpg")
+        .args([
+            "--batch",
+            "--no-autostart",
+            "--lock-never",
+            "--no-auto-key-retrieve",
+            "--verify",
+        ])
+        .arg(sig)
+        .arg(store_path)
+        .output()
+        .context("failed to execute `gpg --verify`")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "GPG signature verification FAILED for {}:\n{err}",
+            store_path.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn load_verified(
     store_path: &Path,
     mode: SignMode,
@@ -116,19 +187,7 @@ pub fn load_verified(
                     sig.display()
                 );
             }
-            let out = Command::new("gpg")
-                .args(["--batch", "--verify"])
-                .arg(&sig)
-                .arg(store_path)
-                .output()
-                .context("failed to execute `gpg --verify`")?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                bail!(
-                    "GPG signature verification FAILED for {}:\n{err}",
-                    store_path.display()
-                );
-            }
+            verify_gpg_signature(&sig, store_path)?;
         }
         SignMode::Ssh => {
             let sig = sig_path_for(store_path, SignMode::Ssh).unwrap();
