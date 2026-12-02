@@ -87,4 +87,4 @@ agent-gate check /path/to/repo \
 
 ## Teams & Enterprise
 
-The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team needs fleet-wide signed repo approvals, MDM deployment, SIEM audit streaming, or hardening alongside [`agent-taint`](https://github.com/darkobas2/agent-taint), open an issue in [darkobas2/agent-gate](https://github.com/darkobas2/agent-gate/issues).
+The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team needs fleet-wide signed repo approvals, MDM deployment, SIEM audit streaming, or hardening alongside [`agent-taint`](https://github.com/darkobas2/agent-taint), email [darkobas@gmail.com](mailto:darkobas@gmail.com).
