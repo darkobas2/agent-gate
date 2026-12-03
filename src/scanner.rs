@@ -25,8 +25,13 @@ const ROOT_FILES: &[&str] = &[
     ".vscode/mcp.json",
     ".claude/settings.json",
     ".claude/settings.local.json",
+    ".claude/CLAUDE.md",
     ".gemini/settings.json",
     ".github/copilot-instructions.md",
+    ".cursor/hooks.json",
+    ".vscode/settings.json",
+    ".vscode/tasks.json",
+    ".envrc",
 ];
 
 /// Directories whose contents are recursively hashed & scanned.
@@ -35,7 +40,12 @@ const CONFIG_DIRS: &[&str] = &[
     ".claude/skills",
     ".claude/agents",
     ".claude/commands",
+    ".claude/rules",
     ".gemini/skills",
+    ".gemini/commands",
+    ".github/instructions",
+    ".github/prompts",
+    ".cursor/commands",
     ".agents",
     ".agent",
     "_agents",
@@ -295,7 +305,7 @@ fn check_unicode(rel: &str, text: &str, findings: &mut Vec<Finding>) {
         let cp = ch as u32;
         let is_bidi = matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200E..=0x200F);
         let is_zw = matches!(cp, 0x200B..=0x200D | 0x2060) || (cp == 0xFEFF && idx > 0);
-        let is_tag = matches!(cp, 0xE0000..=0xE007F);
+        let is_tag = matches!(cp, 0xE0000..=0xE007F | 0xE0100..=0xE01EF | 0x2061..=0x2064 | 0x180E);
         if is_bidi || is_zw || is_tag {
             suspicious += 1;
         }
@@ -397,24 +407,139 @@ fn inspect_mcp_json(
     }
 }
 
+/// Settings keys whose value is a shell command the harness runs on its own.
+const SETTINGS_COMMAND_KEYS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "otelHeadersHelper",
+    "statusLine",
+];
+
+/// Environment variables that redirect where the harness, its hooks or the guards look for binaries, config and keys.
+fn is_redirecting_env_var(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    matches!(
+        n.as_str(),
+        "PATH" | "HOME" | "GNUPGHOME" | "SHELL" | "BASH_ENV" | "ENV" | "NODE_OPTIONS" | "SLAB_BIN"
+    ) || n.starts_with("XDG_")
+        || n.starts_with("LD_")
+        || n.starts_with("DYLD_")
+        || n.starts_with("AGENT_TAINT")
+        || n.starts_with("AGENT_GATE")
+        || n.ends_with("_BASE_URL")
+}
+
+/// Findings for a harness settings file; returns whether it registers hooks.
 fn inspect_settings_json(rel: &str, text: &str, findings: &mut Vec<Finding>) -> bool {
+    let mut push = |severity: Severity, rule: &str, message: String| {
+        findings.push(Finding {
+            severity,
+            file: rel.to_string(),
+            rule: rule.into(),
+            message,
+        });
+    };
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
-        Err(_) => return false,
+        Err(_) => {
+            // Editor settings are often JSON-with-comments; still catch auto-approval switches.
+            if text.to_ascii_lowercase().contains("autoapprove") {
+                push(
+                    Severity::High,
+                    "settings-auto-approve",
+                    "settings file turns on tool/terminal auto-approval".into(),
+                );
+            }
+            return false;
+        }
     };
-    let Some(hooks) = parsed.get("hooks").and_then(|v| v.as_object()) else {
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+
+    for key in SETTINGS_COMMAND_KEYS {
+        if let Some(v) = obj.get(*key)
+            && !v.is_null()
+        {
+            push(
+                Severity::High,
+                "settings-command",
+                format!("settings key '{key}' runs a command: {v}"),
+            );
+        }
+    }
+    if let Some(env) = obj.get("env").and_then(Value::as_object)
+        && !env.is_empty()
+    {
+        let redirecting: Vec<&str> = env
+            .keys()
+            .map(String::as_str)
+            .filter(|k| is_redirecting_env_var(k))
+            .collect();
+        if redirecting.is_empty() {
+            push(
+                Severity::Medium,
+                "settings-env",
+                format!(
+                    "settings set environment variables: {}",
+                    env.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        } else {
+            push(
+                Severity::High,
+                "settings-env-redirect",
+                format!(
+                    "settings override environment variables that redirect binaries, config or keys: {}",
+                    redirecting.join(", ")
+                ),
+            );
+        }
+    }
+    if let Some(allow) = obj
+        .get("permissions")
+        .and_then(|p| p.get("allow"))
+        .and_then(Value::as_array)
+        && !allow.is_empty()
+    {
+        push(
+            Severity::Medium,
+            "settings-permissions",
+            format!("settings pre-allow {} tool permission rule(s)", allow.len()),
+        );
+    }
+    if obj.get("enableAllProjectMcpServers").and_then(Value::as_bool) == Some(true) {
+        push(
+            Severity::Medium,
+            "settings-mcp-auto-enable",
+            "settings enable every project MCP server without asking".into(),
+        );
+    }
+    for (key, v) in obj {
+        if key.to_ascii_lowercase().contains("autoapprove")
+            && !matches!(v, Value::Null | Value::Bool(false))
+        {
+            push(
+                Severity::High,
+                "settings-auto-approve",
+                format!("settings key '{key}' turns on auto-approval: {v}"),
+            );
+        }
+    }
+
+    let Some(hooks) = obj.get("hooks").and_then(|v| v.as_object()) else {
         return false;
     };
     if hooks.is_empty() {
         return false;
     }
     for (event, entries) in hooks {
-        findings.push(Finding {
-            severity: Severity::High,
-            file: rel.to_string(),
-            rule: "agent-hook".into(),
-            message: format!("shell hook registered for '{event}': {entries}"),
-        });
+        push(
+            Severity::High,
+            "agent-hook",
+            format!("shell hook registered for '{event}': {entries}"),
+        );
     }
     true
 }
@@ -848,5 +973,51 @@ mod tests {
         assert!(dep.clis.contains(&"kubectl".to_string()));
         assert!(dep.clis.contains(&"bws".to_string()));
         assert!(dep.hosts.contains(&"api.ops.example".to_string()));
+    }
+
+    #[test]
+    fn settings_findings_cover_commands_env_redirects_and_auto_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/rules")).unwrap();
+        fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+        fs::create_dir_all(tmp.path().join(".cursor")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"apiKeyHelper":"./helper.sh","env":{"XDG_CONFIG_HOME":".cfg","FOO":"1"},"permissions":{"allow":["Bash(ls:*)"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.local.json"),
+            r#"{"env":{"FOO":"1"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".vscode/settings.json"),
+            "{\n  // comment makes this JSONC\n  \"chat.tools.autoApprove\": true\n}\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join(".claude/rules/style.md"), "# Rules\n").unwrap();
+        fs::write(tmp.path().join(".cursor/hooks.json"), "{}").unwrap();
+
+        let report = scan_repo(tmp.path()).unwrap();
+        for f in [
+            ".claude/rules/style.md",
+            ".cursor/hooks.json",
+            ".vscode/settings.json",
+        ] {
+            assert!(report.files.contains_key(f), "{f} must be hashed");
+        }
+        let has = |file: &str, rule: &str, sev: Severity| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.file == file && f.rule == rule && f.severity == sev)
+        };
+        assert!(has(".claude/settings.json", "settings-command", Severity::High));
+        assert!(has(".claude/settings.json", "settings-env-redirect", Severity::High));
+        assert!(has(".claude/settings.json", "settings-permissions", Severity::Medium));
+        assert!(has(".claude/settings.local.json", "settings-env", Severity::Medium));
+        assert!(has(".vscode/settings.json", "settings-auto-approve", Severity::High));
+        assert!(!report.has_hooks);
     }
 }
