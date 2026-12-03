@@ -166,12 +166,23 @@ enum Cmd {
         /// [experimental] Slab wallet or budget.json file for `--record`
         #[arg(long)]
         wallet: Option<PathBuf>,
-        /// Suppress check output when verification passes
+        /// Suppress check output when verification passes (now the default; kept for compatibility)
         #[arg(long, short = 'q')]
         quiet: bool,
+        /// Show full scanned file list even when verification passes
+        #[arg(long, short = 'v')]
+        verbose: bool,
         /// Command to run after verification passes (after `--`)
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Print shell wrapper functions so `claude`, `opencode`, `agy`, etc. run through `agent-gate` automatically
+    InitShell {
+        /// Local signature verification mode (default: gpg)
+        #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
+        verify: SignMode,
+        /// Commands to wrap (default: claude opencode agy)
+        commands: Vec<String>,
     },
     /// Run as a lifecycle hook (reads harness JSON from stdin; blocks on config tamper)
     Hook {
@@ -458,7 +469,7 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
 fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
     let outcome = evaluate_check(opts)?;
 
-    if !opts.quiet || !outcome.ok {
+    if !opts.quiet {
         print_scan(&outcome.report);
         for line in &outcome.header_lines {
             println!("{line}");
@@ -469,6 +480,11 @@ fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
         println!("{}", outcome.summary);
         for d in &outcome.details {
             println!("{d}");
+        }
+    } else if !outcome.ok {
+        eprintln!("{}", outcome.summary);
+        for d in &outcome.details {
+            eprintln!("{d}");
         }
     }
 
@@ -903,7 +919,8 @@ fn real_main() -> Result<ExitCode> {
             min_seq,
             record,
             wallet,
-            quiet,
+            quiet: _,
+            verbose,
             command,
         } => {
             let ok = run_check(&CheckOpts {
@@ -916,7 +933,7 @@ fn real_main() -> Result<ExitCode> {
                 min_seq,
                 record,
                 wallet: wallet.as_deref(),
-                quiet,
+                quiet: !verbose,
                 slab_cfg: &slab_cfg,
             })?;
             if !ok {
@@ -931,6 +948,33 @@ fn real_main() -> Result<ExitCode> {
                 .status()
                 .with_context(|| format!("failed to launch `{}`", command[0]))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+        Cmd::InitShell { verify, commands } => {
+            let defaults = ["claude", "opencode", "agy"];
+            let targets: Vec<&str> = if commands.is_empty() {
+                defaults.to_vec()
+            } else {
+                commands.iter().map(String::as_str).collect()
+            };
+            let verify_flag = if verify == SignMode::Gpg {
+                String::new()
+            } else {
+                format!(" --verify {verify}")
+            };
+            println!("# Add to ~/.bashrc or ~/.zshrc: eval \"$(agent-gate init-shell)\"");
+            for name in targets {
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    bail!("invalid command name for init-shell: `{name}`");
+                }
+                println!(
+                    "if command -v {name} >/dev/null 2>&1; then\n  {name}() {{ agent-gate run{verify_flag} -- {name} \"$@\"; }}\nfi"
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Hook {
             harness,
