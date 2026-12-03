@@ -118,6 +118,9 @@ enum Cmd {
         /// Local signature verification mode (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Full GPG fingerprint the approval store must be signed by (`--verify gpg`); without it any key in the keyring is accepted
+        #[arg(long)]
+        gpg_key: Option<String>,
         /// SSH allowed_signers file for `--verify ssh`
         #[arg(long)]
         allowed_signers: Option<PathBuf>,
@@ -148,6 +151,9 @@ enum Cmd {
         /// Local signature verification mode (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Full GPG fingerprint the approval store must be signed by (`--verify gpg`); without it any key in the keyring is accepted
+        #[arg(long)]
+        gpg_key: Option<String>,
         /// SSH allowed_signers file for `--verify ssh`
         #[arg(long)]
         allowed_signers: Option<PathBuf>,
@@ -192,6 +198,9 @@ enum Cmd {
         /// Local signature verification mode (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Full GPG fingerprint the approval store must be signed by (`--verify gpg`); without it any key in the keyring is accepted
+        #[arg(long)]
+        gpg_key: Option<String>,
         /// SSH allowed_signers file for `--verify ssh`
         #[arg(long)]
         allowed_signers: Option<PathBuf>,
@@ -205,7 +214,7 @@ enum Cmd {
         #[arg(long)]
         min_seq: Option<u64>,
         /// Audit/learn mode: log would-be blocks to audit.jsonl without blocking tool calls
-        #[arg(long, env = "AGENT_GATE_AUDIT")]
+        #[arg(long)]
         audit: bool,
     },
     /// Install user-level plugin/hook for Claude Code, Antigravity (agy), or OpenCode
@@ -216,6 +225,9 @@ enum Cmd {
         /// Verification mode the hook will enforce (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Full GPG fingerprint the hook requires the approval store to be signed by
+        #[arg(long)]
+        gpg_key: Option<String>,
         /// Install hook in audit/learn mode (logs would-be blocks without blocking)
         #[arg(long)]
         audit: bool,
@@ -310,6 +322,7 @@ struct CheckOpts<'a> {
     path: &'a Path,
     store_path: &'a Path,
     verify: SignMode,
+    gpg_signer: Option<&'a str>,
     allowed_signers: Option<&'a Path>,
     principal: Option<&'a str>,
     policy_feed: Option<&'a str>,
@@ -375,6 +388,7 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
         let store = load_verified(
             opts.store_path,
             opts.verify,
+            opts.gpg_signer,
             opts.allowed_signers,
             opts.principal,
             opts.quiet,
@@ -571,6 +585,7 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
         path: &repo_path,
         store_path: opts.store_path,
         verify: opts.verify,
+        gpg_signer: opts.gpg_signer,
         allowed_signers: opts.allowed_signers,
         principal: opts.principal,
         policy_feed: opts.policy_feed,
@@ -724,8 +739,7 @@ fn real_main() -> Result<ExitCode> {
                 println!("No approval store at {}", store_path.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            let bytes = fs::read(&store_path)?;
-            let mut store: ApprovalStore = serde_json::from_slice(&bytes)?;
+            let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             let removed = store::prune_missing_repos(&mut store);
             if removed.is_empty() {
                 println!(
@@ -771,8 +785,7 @@ fn real_main() -> Result<ExitCode> {
                     store_path.display()
                 );
             }
-            let bytes = fs::read(&store_path)?;
-            let mut store: ApprovalStore = serde_json::from_slice(&bytes)?;
+            let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             let guard = guards::snapshot(&install::home_dir()?);
             if !guard.is_installed() {
                 bail!(
@@ -829,18 +842,7 @@ fn real_main() -> Result<ExitCode> {
                 );
             }
 
-            let mut store = if store_path.exists() {
-                let bytes = fs::read(&store_path)?;
-                serde_json::from_slice(&bytes).unwrap_or(ApprovalStore {
-                    version: 1,
-                    ..Default::default()
-                })
-            } else {
-                ApprovalStore {
-                    version: 1,
-                    ..Default::default()
-                }
-            };
+            let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             store.version = 1;
             let guard = guards::snapshot(&install::home_dir()?);
             if guard.is_installed() {
@@ -883,6 +885,7 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Check {
             path,
             verify,
+            gpg_key,
             allowed_signers,
             principal,
             policy_feed,
@@ -895,6 +898,7 @@ fn real_main() -> Result<ExitCode> {
                 path: &path,
                 store_path: &store_path,
                 verify,
+                gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
                 principal: principal.as_deref(),
                 policy_feed: policy_feed.as_deref(),
@@ -913,6 +917,7 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Run {
             path,
             verify,
+            gpg_key,
             allowed_signers,
             principal,
             policy_feed,
@@ -927,6 +932,7 @@ fn real_main() -> Result<ExitCode> {
                 path: &path,
                 store_path: &store_path,
                 verify,
+                gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
                 principal: principal.as_deref(),
                 policy_feed: policy_feed.as_deref(),
@@ -979,6 +985,7 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Hook {
             harness,
             verify,
+            gpg_key,
             allowed_signers,
             principal,
             policy_feed,
@@ -990,6 +997,7 @@ fn real_main() -> Result<ExitCode> {
                 path: Path::new("."),
                 store_path: &store_path,
                 verify,
+                gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
                 principal: principal.as_deref(),
                 policy_feed: policy_feed.as_deref(),
@@ -1004,9 +1012,10 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Install {
             harness,
             verify,
+            gpg_key,
             audit,
         } => {
-            install_harness(harness, verify, audit)?;
+            install_harness(harness, verify, gpg_key.as_deref(), audit)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Slab { sub } => match sub {
@@ -1090,6 +1099,7 @@ mod tests {
             path: &deep,
             store_path: &store_path,
             verify: SignMode::Unsigned,
+            gpg_signer: None,
             allowed_signers: None,
             principal: None,
             policy_feed: None,

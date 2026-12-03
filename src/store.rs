@@ -108,13 +108,79 @@ fn gnupg_home() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".gnupg"))
 }
 
+/// A full fingerprint as typed (spaces and a leading `0x` dropped), uppercased.
+fn normalize_fingerprint(raw: &str) -> Result<String> {
+    let t = raw.trim();
+    let t = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    let fpr: String = t
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if fpr.len() < 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("--gpg-key must be a full key fingerprint (40+ hex characters), got `{raw}`");
+    }
+    Ok(fpr)
+}
+
+/// Fingerprints (signing key and its primary key) from the `VALIDSIG` lines of GnuPG `--status-fd` output.
+fn valid_sig_fingerprints(status: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("[GNUPG:] VALIDSIG ") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        for f in [fields.first(), fields.last()].into_iter().flatten() {
+            let f = f.to_ascii_uppercase();
+            if f.len() >= 40 && f.bytes().all(|b| b.is_ascii_hexdigit()) && !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Decide a GnuPG verification from its exit status and status lines: there must be a valid signature, not from a
+/// revoked key, and from `pinned` when a signer is pinned.
+fn judge_gpg_status(
+    success: bool,
+    status: &str,
+    stderr: &str,
+    pinned: Option<&str>,
+    store_path: &Path,
+) -> Result<()> {
+    let signers = valid_sig_fingerprints(status);
+    if !success || signers.is_empty() || status.contains("[GNUPG:] REVKEYSIG ") {
+        bail!(
+            "GPG signature verification FAILED for {}:\n{stderr}",
+            store_path.display()
+        );
+    }
+    if let Some(pin) = pinned
+        && !signers.iter().any(|f| f == pin)
+    {
+        bail!(
+            "GPG signature on {} is valid but from {}, not the pinned signer {pin}",
+            store_path.display(),
+            signers.join(" / ")
+        );
+    }
+    Ok(())
+}
+
 /// Verify a detached GPG signature without touching `gpg-agent`, `scdaemon` / smartcards,
-/// or `~/.gnupg` lockfiles.
+/// or `~/.gnupg` lockfiles. With `signer` (a full fingerprint) only that key's signature passes;
+/// without it any key in the keyring does.
 ///
 /// Prefers `gpgv` when a file-based public keyring (`pubring.kbx` / `pubring.gpg`) is
 /// present and GnuPG's SQLite `keyboxd` (`public-keys.d/pubring.db`) is not in use.
 /// Falls back to `gpg --batch --no-autostart --lock-never --no-auto-key-retrieve --verify`.
-fn verify_gpg_signature(sig: &Path, store_path: &Path) -> Result<()> {
+fn verify_gpg_signature(sig: &Path, store_path: &Path, signer: Option<&str>) -> Result<()> {
+    let pinned = signer.map(normalize_fingerprint).transpose()?;
     if let Some(home) = gnupg_home() {
         let uses_keyboxd = home.join("public-keys.d").join("pubring.db").exists();
         if !uses_keyboxd {
@@ -125,17 +191,19 @@ fn verify_gpg_signature(sig: &Path, store_path: &Path) -> Result<()> {
                 .collect();
             if !keyrings.is_empty() {
                 let mut cmd = Command::new("gpgv");
+                cmd.args(["--status-fd", "1"]);
                 for kr in &keyrings {
                     cmd.arg("--keyring").arg(kr);
                 }
                 cmd.arg(sig).arg(store_path);
                 match cmd.output() {
-                    Ok(out) if out.status.success() => return Ok(()),
                     Ok(out) => {
-                        let err = String::from_utf8_lossy(&out.stderr);
-                        bail!(
-                            "GPG signature verification FAILED for {}:\n{err}",
-                            store_path.display()
+                        return judge_gpg_status(
+                            out.status.success(),
+                            &String::from_utf8_lossy(&out.stdout),
+                            &String::from_utf8_lossy(&out.stderr),
+                            pinned.as_deref(),
+                            store_path,
                         );
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -151,25 +219,136 @@ fn verify_gpg_signature(sig: &Path, store_path: &Path) -> Result<()> {
             "--no-autostart",
             "--lock-never",
             "--no-auto-key-retrieve",
+            "--status-fd",
+            "1",
             "--verify",
         ])
         .arg(sig)
         .arg(store_path)
         .output()
         .context("failed to execute `gpg --verify`")?;
+    judge_gpg_status(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        pinned.as_deref(),
+        store_path,
+    )
+}
+
+fn verify_ssh_signature(
+    sig: &Path,
+    store_path: &Path,
+    signers: &Path,
+    principal: &str,
+) -> Result<()> {
+    let file =
+        fs::File::open(store_path).with_context(|| format!("opening {}", store_path.display()))?;
+    let out = Command::new("ssh-keygen")
+        .args(["-Y", "verify", "-f"])
+        .arg(signers)
+        .args(["-I", principal, "-n", SSH_NAMESPACE, "-s"])
+        .arg(sig)
+        .stdin(Stdio::from(file))
+        .output()
+        .context("failed to execute `ssh-keygen -Y verify`")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "GPG signature verification FAILED for {}:\n{err}",
+            "SSH signature verification FAILED for {}:\n{err}",
             store_path.display()
         );
     }
     Ok(())
 }
 
+/// The public half of an SSH signing key: `<key>.pub` when it is there, else derived with `ssh-keygen -y`.
+fn ssh_public_key(key: &Path) -> Result<String> {
+    let is_pub = key.extension().is_some_and(|e| e == "pub");
+    let pub_path = if is_pub {
+        key.to_path_buf()
+    } else {
+        PathBuf::from(format!("{}.pub", key.display()))
+    };
+    let line = if pub_path.exists() {
+        fs::read_to_string(&pub_path).with_context(|| format!("reading {}", pub_path.display()))?
+    } else {
+        let out = Command::new("ssh-keygen")
+            .arg("-y")
+            .arg("-f")
+            .arg(key)
+            .output()
+            .context("failed to execute `ssh-keygen -y`")?;
+        if !out.status.success() {
+            bail!(
+                "cannot derive the public key of {}:\n{}",
+                key.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let mut parts = line.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(kind), Some(blob)) => Ok(format!("{kind} {blob}")),
+        _ => bail!("no SSH public key found for {}", key.display()),
+    }
+}
+
+/// The store as it is, for a command that changes and re-signs it. Its current signature is verified first
+/// (for SSH, against the key about to sign), because re-signing would otherwise put a good signature on
+/// whatever was written into the file in the meantime. A new store when there is none yet.
+pub fn load_for_update(
+    store_path: &Path,
+    mode: SignMode,
+    ssh_key: Option<&Path>,
+) -> Result<ApprovalStore> {
+    if !store_path.exists() {
+        return Ok(ApprovalStore {
+            version: 1,
+            ..Default::default()
+        });
+    }
+    let verified = match mode {
+        SignMode::Gpg => {
+            let sig = sig_path_for(store_path, SignMode::Gpg).unwrap();
+            if sig.exists() {
+                verify_gpg_signature(&sig, store_path, None)
+            } else {
+                Err(anyhow::anyhow!("missing GPG signature {}", sig.display()))
+            }
+        }
+        SignMode::Ssh => (|| {
+            let key = ssh_key.context("--ssh-key <path> is required for --sign ssh")?;
+            let sig = sig_path_for(store_path, SignMode::Ssh).unwrap();
+            if !sig.exists() {
+                bail!("missing SSH signature {}", sig.display());
+            }
+            let mut signers = tempfile::NamedTempFile::new()?;
+            {
+                use std::io::Write;
+                writeln!(signers, "{SSH_NAMESPACE} {}", ssh_public_key(key)?)?;
+            }
+            verify_ssh_signature(&sig, store_path, signers.path(), SSH_NAMESPACE)
+        })(),
+        SignMode::Unsigned => Ok(()),
+    };
+    verified.with_context(|| {
+        format!(
+            "refusing to change and re-sign {p}: its current contents are not covered by a valid signature. \
+             Look at what changed in it; to start over, move it aside (`mv {p} {p}.bad`) and approve again",
+            p = store_path.display()
+        )
+    })?;
+    let bytes =
+        fs::read(store_path).with_context(|| format!("reading {}", store_path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", store_path.display()))
+}
+
 pub fn load_verified(
     store_path: &Path,
     mode: SignMode,
+    gpg_signer: Option<&str>,
     allowed_signers: Option<&Path>,
     principal: Option<&str>,
     quiet: bool,
@@ -190,7 +369,7 @@ pub fn load_verified(
                     sig.display()
                 );
             }
-            verify_gpg_signature(&sig, store_path)?;
+            verify_gpg_signature(&sig, store_path, gpg_signer)?;
         }
         SignMode::Ssh => {
             let sig = sig_path_for(store_path, SignMode::Ssh).unwrap();
@@ -203,24 +382,7 @@ pub fn load_verified(
             let signers = allowed_signers.context(
                 "--allowed-signers <file> is required for --verify ssh (format: '<principal> <ssh-pubkey>')",
             )?;
-            let id = principal.unwrap_or("agent-gate");
-            let file = fs::File::open(store_path)
-                .with_context(|| format!("opening {}", store_path.display()))?;
-            let out = Command::new("ssh-keygen")
-                .args(["-Y", "verify", "-f"])
-                .arg(signers)
-                .args(["-I", id, "-n", SSH_NAMESPACE, "-s"])
-                .arg(&sig)
-                .stdin(Stdio::from(file))
-                .output()
-                .context("failed to execute `ssh-keygen -Y verify`")?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                bail!(
-                    "SSH signature verification FAILED for {}:\n{err}",
-                    store_path.display()
-                );
-            }
+            verify_ssh_signature(&sig, store_path, signers, principal.unwrap_or(SSH_NAMESPACE))?;
         }
         SignMode::Unsigned => {
             if !quiet {
@@ -439,7 +601,7 @@ mod tests {
         );
         save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
 
-        let loaded = load_verified(&store_path, SignMode::Unsigned, None, None, false).unwrap();
+        let loaded = load_verified(&store_path, SignMode::Unsigned, None, None, None, false).unwrap();
         let approved = loaded.repos.get(&scan1.repo_root).unwrap();
         assert!(diff_against_approval(&scan1, approved).is_clean());
 
@@ -619,5 +781,72 @@ mod tests {
             resolve_approved_root(&canon, &store).unwrap(),
             ApprovedRoot::NotApproved
         ));
+    }
+
+    #[test]
+    fn gpg_status_needs_a_valid_signature_from_the_pinned_key() {
+        let fpr = "A".repeat(40);
+        let primary = "B".repeat(40);
+        let status = format!(
+            "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 1234 someone\n[GNUPG:] VALIDSIG {fpr} 2026-12-03 1 0 4 0 22 10 00 {primary}\n"
+        );
+        let p = Path::new("/tmp/approved.json");
+        assert!(judge_gpg_status(true, &status, "", None, p).is_ok());
+        assert!(judge_gpg_status(true, &status, "", Some(&fpr), p).is_ok());
+        assert!(judge_gpg_status(true, &status, "", Some(&primary), p).is_ok());
+        // Another key in the keyring signed it
+        assert!(judge_gpg_status(true, &status, "", Some(&"C".repeat(40)), p).is_err());
+        // Exit status 0 with no VALIDSIG line is not a verification
+        assert!(judge_gpg_status(true, "[GNUPG:] NEWSIG\n", "", None, p).is_err());
+        assert!(judge_gpg_status(false, &status, "", None, p).is_err());
+        let revoked = format!("{status}[GNUPG:] REVKEYSIG 1234 someone\n");
+        assert!(judge_gpg_status(true, &revoked, "", None, p).is_err());
+
+        assert_eq!(
+            normalize_fingerprint("0xaaaa aaaa aaaa aaaa aaaa  aaaa aaaa aaaa aaaa aaaa").unwrap(),
+            fpr
+        );
+        assert!(normalize_fingerprint("DEADBEEF").is_err());
+    }
+
+    #[test]
+    fn load_for_update_refuses_a_store_whose_signature_does_not_cover_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("approved.json");
+
+        // No store yet: a new one.
+        let fresh = load_for_update(&store_path, SignMode::Gpg, None).unwrap();
+        assert!(fresh.repos.is_empty());
+
+        // A store with no signature must not be picked up and re-signed in a signed mode.
+        save_and_sign(&store_path, &fresh, SignMode::Unsigned, None, None).unwrap();
+        assert!(load_for_update(&store_path, SignMode::Gpg, None).is_err());
+        assert!(load_for_update(&store_path, SignMode::Unsigned, None).is_ok());
+
+        // SSH: signed by the key about to sign passes; edited afterwards, or another key, does not.
+        let key = dir.path().join("id_test");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no ssh-keygen here
+        }
+        save_and_sign(&store_path, &fresh, SignMode::Ssh, None, Some(&key)).unwrap();
+        assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_ok());
+
+        let other = dir.path().join("id_other");
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&other)
+            .status()
+            .unwrap();
+        assert!(load_for_update(&store_path, SignMode::Ssh, Some(&other)).is_err());
+
+        let mut edited: ApprovalStore =
+            serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+        edited.allowed_guard_hashes.push("ab".repeat(32));
+        fs::write(&store_path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+        assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_err());
     }
 }
