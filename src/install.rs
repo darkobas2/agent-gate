@@ -65,9 +65,37 @@ fn ensure_claude_event(
     Ok(true)
 }
 
-pub fn install_harness(harness: Harness, verify: SignMode, audit: bool) -> Result<()> {
+/// Claude Code's hook command, failing closed: Claude Code runs the tool when a hook exits with anything but 2
+/// (a missing binary is 127), so any failure becomes a block.
+fn claude_hook_command(flags: &str) -> String {
+    format!(
+        "agent-gate hook claude {flags}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-gate: gate failed (exit $s), blocking; is agent-gate on PATH?\" >&2; exit 2; }}"
+    )
+}
+
+pub fn install_harness(
+    harness: Harness,
+    verify: SignMode,
+    gpg_key: Option<&str>,
+    audit: bool,
+) -> Result<()> {
     let home = home_dir()?;
     let audit_flag = if audit { " --audit" } else { "" };
+    let signer: Option<String> = match gpg_key {
+        Some(k) => {
+            let fpr: String = k.chars().filter(|c| !c.is_whitespace()).collect();
+            if fpr.len() < 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                anyhow::bail!("--gpg-key must be a full key fingerprint (40+ hex characters)");
+            }
+            Some(fpr)
+        }
+        None => None,
+    };
+    let signer_flag = signer
+        .as_deref()
+        .map(|f| format!(" --gpg-key {f}"))
+        .unwrap_or_default();
+    let flags = format!("--verify {verify}{signer_flag}{audit_flag}");
 
     match harness {
         Harness::Claude => {
@@ -82,7 +110,7 @@ pub fn install_harness(harness: Harness, verify: SignMode, audit: bool) -> Resul
                 json!({})
             };
 
-            let cmd = format!("agent-gate hook claude --verify {verify}{audit_flag}");
+            let cmd = claude_hook_command(&flags);
             let hooks = doc
                 .as_object_mut()
                 .context("~/.claude/settings.json must be a JSON object")?
@@ -115,7 +143,7 @@ pub fn install_harness(harness: Harness, verify: SignMode, audit: bool) -> Resul
                 .join("agent-gate");
             fs::create_dir_all(&dir)?;
 
-            let cmd = format!("agent-gate hook agy --verify {verify}{audit_flag}");
+            let cmd = format!("agent-gate hook agy {flags}");
             let plugin_json = json!({
                 "name": "agent-gate",
                 "description": "Pre-session and mid-session supply-chain gate for repository agent configs"
@@ -161,6 +189,10 @@ pub fn install_harness(harness: Harness, verify: SignMode, audit: bool) -> Resul
             let dir = home.join(".config").join("opencode").join("plugins");
             fs::create_dir_all(&dir)?;
             let plugin_path = dir.join("agent-gate.ts");
+            let opencode_signer = signer
+                .as_deref()
+                .map(|f| format!(", \"--gpg-key\", \"{f}\""))
+                .unwrap_or_default();
             let ts = format!(
                 r#"import {{ spawnSync }} from "node:child_process";
 import {{ existsSync }} from "node:fs";
@@ -197,7 +229,7 @@ export default {{
     const runGate = (quiet: boolean) => {{
       const args = ["check"];
       if (quiet) args.push("--quiet");
-      args.push("--verify", "{verify}", ".");
+      args.push("--verify", "{verify}"{opencode_signer}, ".");
       const res = execAgentGate(args, directory);
       if (res.error) {{
         throw new Error(`agent-gate failed to run: ${{res.error.message}}`);
@@ -247,7 +279,7 @@ export default {{
                 .as_array_mut()
                 .context("hooks.preToolUse must be a JSON array")?;
 
-            let cmd = format!("agent-gate hook cursor --verify {verify}{audit_flag}");
+            let cmd = format!("agent-gate hook cursor {flags}");
             let mut updated = false;
             let mut found = false;
             for item in arr.iter_mut() {
@@ -289,7 +321,7 @@ export default {{
             let dir = home.join(".copilot").join("hooks");
             fs::create_dir_all(&dir)?;
             let hooks_path = dir.join("agent-gate.json");
-            let cmd = format!("agent-gate hook vscode --verify {verify}{audit_flag}");
+            let cmd = format!("agent-gate hook vscode {flags}");
             let doc = json!({
                 "version": 1,
                 "hooks": {
@@ -311,6 +343,11 @@ export default {{
     }
 
     println!("Note: for maximum security (before any host reads repo files), wrap launches with:");
-    println!("  agent-gate run --verify {verify} -- <claude|agy|opencode>");
+    println!("  agent-gate run --verify {verify}{signer_flag} -- <claude|agy|opencode>");
+    if verify == SignMode::Gpg && signer.is_none() {
+        println!(
+            "Note: no --gpg-key <fingerprint> given, so the hook accepts a store signed by any key in your GPG keyring."
+        );
+    }
     Ok(())
 }
