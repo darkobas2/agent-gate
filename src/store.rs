@@ -172,44 +172,80 @@ fn judge_gpg_status(
     Ok(())
 }
 
+/// Dedicated public keyring exported next to `approvals.json` so `gpgv` can verify
+/// signatures without invoking `gpg`, `keyboxd`, `gpg-agent`, or smartcard `scdaemon`.
+pub fn gpg_keyring_path_for(store_path: &Path) -> PathBuf {
+    match store_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("trusted.gpg"),
+        _ => PathBuf::from("trusted.gpg"),
+    }
+}
+
+fn export_gpg_keyring(store_path: &Path, gpg_key: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new("gpg");
+    cmd.args(["--batch", "--no-armor", "--export"]);
+    if let Some(k) = gpg_key {
+        cmd.arg(k);
+    }
+    let out = cmd.output().context("failed to execute `gpg --export`")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Ok(());
+    }
+    let dst = gpg_keyring_path_for(store_path);
+    let tmp = dst.with_extension("gpg.tmp");
+    fs::write(&tmp, &out.stdout).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, &dst)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), dst.display()))?;
+    Ok(())
+}
+
 /// Verify a detached GPG signature without touching `gpg-agent`, `scdaemon` / smartcards,
 /// or `~/.gnupg` lockfiles. With `signer` (a full fingerprint) only that key's signature passes;
 /// without it any key in the keyring does.
 ///
-/// Prefers `gpgv` when a file-based public keyring (`pubring.kbx` / `pubring.gpg`) is
-/// present and GnuPG's SQLite `keyboxd` (`public-keys.d/pubring.db`) is not in use.
-/// Falls back to `gpg --batch --no-autostart --lock-never --no-auto-key-retrieve --verify`.
+/// Prefers `gpgv` against the exported `trusted.gpg` next to `store_path` (works even when
+/// GnuPG 2.4 `keyboxd` / `public-keys.d/pubring.db` is active), then file-based `~/.gnupg`
+/// keyrings (`pubring.kbx` / `pubring.gpg`), and only falls back to `gpg --verify` if no
+/// standalone keyring or `gpgv` is available.
 fn verify_gpg_signature(sig: &Path, store_path: &Path, signer: Option<&str>) -> Result<()> {
     let pinned = signer.map(normalize_fingerprint).transpose()?;
-    if let Some(home) = gnupg_home() {
+
+    let mut keyrings: Vec<PathBuf> = Vec::new();
+    let exported = gpg_keyring_path_for(store_path);
+    if exported.metadata().is_ok_and(|m| m.len() > 0) {
+        keyrings.push(exported);
+    } else if let Some(home) = gnupg_home() {
         let uses_keyboxd = home.join("public-keys.d").join("pubring.db").exists();
         if !uses_keyboxd {
-            let keyrings: Vec<PathBuf> = ["pubring.kbx", "pubring.gpg"]
-                .iter()
-                .map(|f| home.join(f))
-                .filter(|p| p.exists())
-                .collect();
-            if !keyrings.is_empty() {
-                let mut cmd = Command::new("gpgv");
-                cmd.args(["--status-fd", "1"]);
-                for kr in &keyrings {
-                    cmd.arg("--keyring").arg(kr);
-                }
-                cmd.arg(sig).arg(store_path);
-                match cmd.output() {
-                    Ok(out) => {
-                        return judge_gpg_status(
-                            out.status.success(),
-                            &String::from_utf8_lossy(&out.stdout),
-                            &String::from_utf8_lossy(&out.stderr),
-                            pinned.as_deref(),
-                            store_path,
-                        );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).context("failed to execute `gpgv`"),
+            for f in ["pubring.kbx", "pubring.gpg"] {
+                let p = home.join(f);
+                if p.exists() {
+                    keyrings.push(p);
                 }
             }
+        }
+    }
+
+    if !keyrings.is_empty() {
+        let mut cmd = Command::new("gpgv");
+        cmd.args(["--status-fd", "1"]);
+        for kr in &keyrings {
+            cmd.arg("--keyring").arg(kr);
+        }
+        cmd.arg(sig).arg(store_path);
+        match cmd.output() {
+            Ok(out) => {
+                return judge_gpg_status(
+                    out.status.success(),
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                    pinned.as_deref(),
+                    store_path,
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("failed to execute `gpgv`"),
         }
     }
 
@@ -436,6 +472,9 @@ pub fn save_and_sign(
             if !status.success() {
                 bail!("gpg signing failed with status {status}");
             }
+            // Export public key(s) next to the store so `gpgv` can verify agent-free
+            // even on GnuPG 2.4 `keyboxd` systems (avoids touching scdaemon / smartcards).
+            let _ = export_gpg_keyring(store_path, gpg_key);
         }
         SignMode::Ssh => {
             let key = ssh_key.context("--ssh-key <path> is required for --sign ssh")?;
