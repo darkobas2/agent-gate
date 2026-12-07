@@ -450,47 +450,84 @@ pub fn save_and_sign(
     }
 
     let json = serde_json::to_vec_pretty(store)?;
-    let tmp = store_path.with_extension("json.tmp");
+    let tmp = PathBuf::from(format!("{}.tmp", store_path.display()));
     fs::write(&tmp, &json).with_context(|| format!("writing {}", tmp.display()))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, store_path)
-        .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
 
+    // Sign the staged temp file BEFORE replacing `store_path`, so a cancelled or failed
+    // GPG/SSH sign (e.g. cancelled pinentry, untouched YubiKey, wrong key) never overwrites
+    // or strands an unsigned `approved.json`.
     match mode {
         SignMode::Gpg => {
             let sig = sig_path_for(store_path, SignMode::Gpg).unwrap();
+            let sig_tmp = PathBuf::from(format!("{}.tmp", sig.display()));
             let mut cmd = Command::new("gpg");
             cmd.args(["--yes", "--armor", "--detach-sign", "--output"])
-                .arg(&sig);
+                .arg(&sig_tmp);
             if let Some(k) = gpg_key {
                 cmd.args(["--local-user", k]);
             }
-            cmd.arg(store_path);
-            let status = cmd
-                .status()
-                .context("failed to execute `gpg --detach-sign`")?;
+            cmd.arg(&tmp);
+            let status = match cmd.status() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::remove_file(&sig_tmp);
+                    return Err(e).context("failed to execute `gpg --detach-sign`");
+                }
+            };
             if !status.success() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(&sig_tmp);
                 bail!("gpg signing failed with status {status}");
             }
+            fs::rename(&tmp, store_path)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+            fs::rename(&sig_tmp, &sig)
+                .with_context(|| format!("renaming {} -> {}", sig_tmp.display(), sig.display()))?;
             // Export public key(s) next to the store so `gpgv` can verify agent-free
             // even on GnuPG 2.4 `keyboxd` systems (avoids touching scdaemon / smartcards).
             let _ = export_gpg_keyring(store_path, gpg_key);
         }
         SignMode::Ssh => {
-            let key = ssh_key.context("--ssh-key <path> is required for --sign ssh")?;
-            let out = Command::new("ssh-keygen")
+            let key = match ssh_key {
+                Some(k) => k,
+                None => {
+                    let _ = fs::remove_file(&tmp);
+                    bail!("--ssh-key <path> is required for --sign ssh");
+                }
+            };
+            let sig = sig_path_for(store_path, SignMode::Ssh).unwrap();
+            let sig_tmp = PathBuf::from(format!("{}.sig", tmp.display()));
+            let out = match Command::new("ssh-keygen")
                 .args(["-Y", "sign", "-f"])
                 .arg(key)
                 .args(["-n", SSH_NAMESPACE])
-                .arg(store_path)
+                .arg(&tmp)
                 .output()
-                .context("failed to execute `ssh-keygen -Y sign`")?;
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::remove_file(&sig_tmp);
+                    return Err(e).context("failed to execute `ssh-keygen -Y sign`");
+                }
+            };
             if !out.status.success() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(&sig_tmp);
                 let err = String::from_utf8_lossy(&out.stderr);
                 bail!("ssh-keygen signing failed:\n{err}");
             }
+            fs::rename(&tmp, store_path)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+            fs::rename(&sig_tmp, &sig)
+                .with_context(|| format!("renaming {} -> {}", sig_tmp.display(), sig.display()))?;
         }
-        SignMode::Unsigned => {}
+        SignMode::Unsigned => {
+            fs::rename(&tmp, store_path)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+        }
     }
 
     Ok(())
@@ -887,5 +924,39 @@ mod tests {
         edited.allowed_guard_hashes.push("ab".repeat(32));
         fs::write(&store_path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
         assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn failed_signing_does_not_strand_or_corrupt_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("approved.json");
+        let fresh = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+
+        // 1. First-time sign failure must not leave an unsigned approved.json behind
+        let missing_key = dir.path().join("no_such_key");
+        assert!(save_and_sign(&store_path, &fresh, SignMode::Ssh, None, Some(&missing_key)).is_err());
+        assert!(!store_path.exists(), "failed first-time sign must not create approved.json");
+        assert!(!PathBuf::from(format!("{}.tmp", store_path.display())).exists());
+
+        // 2. Subsequent sign failure must leave existing signed store untouched and still valid
+        let key = dir.path().join("id_test");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        save_and_sign(&store_path, &fresh, SignMode::Ssh, None, Some(&key)).unwrap();
+        let orig_bytes = fs::read(&store_path).unwrap();
+
+        let mut updated = fresh.clone();
+        updated.allowed_guard_hashes.push("cd".repeat(32));
+        assert!(save_and_sign(&store_path, &updated, SignMode::Ssh, None, Some(&missing_key)).is_err());
+        assert_eq!(fs::read(&store_path).unwrap(), orig_bytes);
+        assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_ok());
     }
 }
