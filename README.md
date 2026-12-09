@@ -7,6 +7,7 @@
 Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**). Audits a repository's agent configuration (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, skills, rules) **before** your agent host trusts it.
 
 - **Local by default:** offline static scanner + BLAKE3 hash approval store outside the repo (`~/.config/agent-gate/approved.json`), protected by **GPG**, **SSH (`ssh-keygen -Y`, FIDO2/YubiKey)**, or unsigned TOFU mode.
+- **Org-signed `taintd cloud` pins (`gate-pins:v1`):** automatically verifies Ed25519-signed org skill & repo config catalogs (`~/.cache/agent-taint/org-gate-pins.json`, synced by `agent-taint sync`) offline against the pinned `server_pubkey_b64` in `~/.config/agent-taint/cloud.json`, and supports pushing repo approvals via `agent-gate approve --push` or `agent-gate push`.
 - **Experimental Slab backend:** verify against an org's offline-signed Slab policy feed (`--policy-feed <owner>/<topic>`) and record immutable pre-session boot attestations to Slab (`--record --wallet budget.json`).
 
 ## Install
@@ -30,6 +31,12 @@ agent-gate scan /path/to/repo --ci
 
 # 2. Approve the current config hashes (default: GPG detached signature)
 agent-gate approve /path/to/repo --sign gpg
+
+# Approve locally AND push BLAKE3 pins to `taintd cloud` (/api/v1/gate-pins, requires TAINTD_ADMIN_TOKEN)
+agent-gate approve /path/to/repo --sign gpg --push
+
+# Or push already-approved local hashes for a repo to `taintd cloud`
+agent-gate push /path/to/repo --server https://taint.example.com
 
 # Or sign with an SSH key (supports FIDO2 / YubiKey ed25519-sk)
 agent-gate approve /path/to/repo --sign ssh --ssh-key ~/.ssh/id_ed25519_sk
@@ -60,7 +67,7 @@ agent-gate install opencode  # installs plugin (session.created + tool.execute.b
 - **Mid-session tamper protection:** `PreToolUse` (Claude Code & Antigravity via `agent-gate hook <claude|agy>`) and `tool.execute.before` (OpenCode via `agent-gate check --quiet`) re-verify config hashes before every tool call — silently on pass, blocking immediately if an agent config file is modified, added, or removed mid-session (e.g., via `git pull` or a write tool).
 - Ready-to-use plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
 
-- **Pins the runtime guard:** when [`agent-taint`](https://github.com/darkobas2/agent-taint) is on `PATH` at `approve`, its binary hash, its Claude Code hook commands, Cursor (`~/.cursor/hooks.json`), VS Code / Copilot (`~/.copilot/hooks/agent-taint.json`), and Antigravity/OpenCode plugin files are recorded in the signed store. Every later `check`/hook fails if any of them changed or disappeared, so switching agent-taint off stops the next tool call (and agent-taint, in turn, asks before anything edits agent-gate's config). Re-run `approve` after upgrading agent-taint.
+- **Pins the runtime guard:** when [`agent-taint`](https://github.com/darkobas2/agent-taint) is on `PATH` at `approve`, its binary hash, its Claude Code hook commands, Cursor (`~/.cursor/hooks.json`), VS Code / Copilot (`~/.copilot/hooks/agent-taint.json`), and Antigravity/OpenCode plugin files are recorded in the signed store. Every later `check`/hook fails if any of them changed or disappeared, so switching agent-taint off stops the next tool call (and agent-taint, in turn, asks before anything edits agent-gate's config). After upgrading `agent-taint`, run `agent-gate refresh-guards` (or `agent-gate refresh-guards --allow-hash <blake3>`) to re-pin the upgraded guard binary across all approved repos.
 
 > For the strongest guarantee (blocking before the host reads any repo files), wrap launches with `agent-gate run -- <claude|agy|opencode>`.
 
