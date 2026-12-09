@@ -7,7 +7,7 @@
 Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**). Audits a repository's agent configuration (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, skills, rules) **before** your agent host trusts it.
 
 - **Local by default:** offline static scanner + BLAKE3 hash approval store outside the repo (`~/.config/agent-gate/approved.json`), protected by **GPG**, **SSH (`ssh-keygen -Y`, FIDO2/YubiKey)**, or unsigned TOFU mode.
-- **Org-signed `taintd cloud` pins (`gate-pins:v1`):** automatically verifies Ed25519-signed org skill & repo config catalogs (`~/.cache/agent-taint/org-gate-pins.json`, synced by `agent-taint sync`) offline against the pinned `server_pubkey_b64` in `~/.config/agent-taint/cloud.json`, and supports pushing repo approvals via `agent-gate approve --push` or `agent-gate push`.
+- **Org-signed `taintd cloud` pins (`gate-pins:v1`):** automatically verifies Ed25519-signed org skill & repo config catalogs (`~/.config/agent-gate/org-pins.json`, synced by `agent-taint sync`) offline against the pinned `server_pubkey_b64` in `~/.config/agent-taint/cloud.json`, and supports pushing repo approvals via `agent-gate approve --push` or `agent-gate push`.
 - **Experimental Slab backend:** verify against an org's offline-signed Slab policy feed (`--policy-feed <owner>/<topic>`) and record immutable pre-session boot attestations to Slab (`--record --wallet budget.json`).
 
 ## Install
@@ -70,6 +70,32 @@ agent-gate install opencode  # installs plugin (session.created + tool.execute.b
 - **Pins the runtime guard:** when [`agent-taint`](https://github.com/darkobas2/agent-taint) is on `PATH` at `approve`, its binary hash, its Claude Code hook commands, Cursor (`~/.cursor/hooks.json`), VS Code / Copilot (`~/.copilot/hooks/agent-taint.json`), and Antigravity/OpenCode plugin files are recorded in the signed store. Every later `check`/hook fails if any of them changed or disappeared, so switching agent-taint off stops the next tool call (and agent-taint, in turn, asks before anything edits agent-gate's config). After upgrading `agent-taint`, run `agent-gate refresh-guards` (or `agent-gate refresh-guards --allow-hash <blake3>`) to re-pin the upgraded guard binary across all approved repos.
 
 > For the strongest guarantee (blocking before the host reads any repo files), wrap launches with `agent-gate run -- <claude|agy|opencode>`.
+
+## Declared runtime permissions (`agent-taint` auto-grants)
+
+Skills (`SKILL.md`), subagents (`.claude/agents/*.md`), rules (`.cursor/rules/*.mdc`, `.cursorrules`), and project instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) can declare narrow runtime permissions via YAML frontmatter (`permissions:`), a fenced ```` ```permissions ```` block, or an explicit `## Agent Permissions` section:
+
+```yaml
+---
+name: bee-finance
+description: Check Gnosis RPC and Grafana metrics
+permissions:
+  scope: repo # `repo` (default, active anywhere in approved repo) or `skill` (active only when skill/subagent is invoked)
+  tools:
+    - kubectl top
+    - gdg
+  destinations:
+    - rpc-gnosis-haproxy.default.svc.bee2.local
+    - github.com/ethersphere/bee
+  mcps:
+    - grafana
+  gh_api:
+    - repos/ethersphere/bee/pulls
+---
+```
+
+- **Strict validation in `agent-gate scan` / `approve`:** wildcards (`*`), bare multi-tenant hosts without an `/owner` subpath (`github.com`, `raw.githubusercontent.com`, `s3.amazonaws.com`, etc.), cloud IMDS addresses (`169.254.169.254`), shell-escape/secret CLIs (`bash`, `python3`, `kubectl exec`, `docker run`, `bws`, `agent-taint`), and control-plane MCPs (`taintd`) are rejected as `[HIGH] invalid-permission-grant` findings.
+- **Cryptographic + live BLAKE3 verification in `agent-taint`:** once signed via `agent-gate approve --sign gpg|ssh` (or org-signed `org-pins.json` `gate-pins:v1`), `agent-taint` verifies the detached store signature offline (`gpgv` or `ssh-keygen -Y verify` — never invoking `gpg` or `scdaemon`) **and** re-checks the live BLAKE3 digest of every config file in the repo before folding `tools`, `destinations`, `mcps`, and `gh_api` into the effective policy. Unsigned stores or post-approval edits fail closed.
 
 ## Experimental Slab mode
 

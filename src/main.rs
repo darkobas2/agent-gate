@@ -1,6 +1,7 @@
 mod cloud_pins;
 mod guards;
 mod install;
+mod permissions;
 mod scanner;
 mod slab_backend;
 mod store;
@@ -327,13 +328,10 @@ enum HookHarness {
     Agy,
 }
 
-fn peek_previous_repo_files(
-    store_path: &Path,
-    repo_root: &str,
-) -> Option<std::collections::BTreeMap<String, String>> {
+fn peek_previous_repo_approval(store_path: &Path, repo_root: &str) -> Option<RepoApproval> {
     let raw = fs::read_to_string(store_path).ok()?;
     let parsed: ApprovalStore = serde_json::from_str(&raw).ok()?;
-    parsed.repos.get(repo_root).map(|r| r.files.clone())
+    parsed.repos.get(repo_root).cloned()
 }
 
 struct CheckOpts<'a> {
@@ -676,7 +674,7 @@ fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
 
     if !opts.quiet {
         let st = Style::stdout();
-        let prev = peek_previous_repo_files(opts.store_path, &outcome.report.repo_root);
+        let prev = peek_previous_repo_approval(opts.store_path, &outcome.report.repo_root);
         print_scan_report(&outcome.report, prev.as_ref(), opts.verbose);
         println!();
         println!("{}", st.section("Verification Verdict"));
@@ -916,7 +914,7 @@ fn real_main() -> Result<ExitCode> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+                let prev = peek_previous_repo_approval(&store_path, &report.repo_root);
                 print_scan_report(&report, prev.as_ref(), verbose);
             }
             if ci {
@@ -1055,7 +1053,7 @@ fn real_main() -> Result<ExitCode> {
             verbose,
         } => {
             let report = scan_repo(&path)?;
-            let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+            let prev = peek_previous_repo_approval(&store_path, &report.repo_root);
             print_scan_report(&report, prev.as_ref(), verbose);
             if report.high_count() > 0 && !force {
                 bail!(
@@ -1091,6 +1089,7 @@ fn real_main() -> Result<ExitCode> {
                     approved_at_unix: now_unix(),
                     sign_mode: sign,
                     files: report.files.clone(),
+                    permissions: report.permissions.clone(),
                 },
             );
 
@@ -1101,6 +1100,21 @@ fn real_main() -> Result<ExitCode> {
                 gpg_key.as_deref(),
                 ssh_key.as_deref(),
             )?;
+            if !report.permissions.is_empty() {
+                if sign == SignMode::Unsigned {
+                    println!(
+                        "  {} Taint grants {} file(s) declared runtime grants, but `--sign unsigned` cannot auto-grant to agent-taint (use gpg or ssh signing)",
+                        st.yellow("!"),
+                        report.permissions.len()
+                    );
+                } else {
+                    println!(
+                        "  {} Taint grants signed runtime grants from {} file(s) for agent-taint",
+                        st.green("✓"),
+                        st.bold(&report.permissions.len().to_string())
+                    );
+                }
+            }
             println!(
                 "  {} Approved     {} file(s) signed ({}) → {}",
                 st.green("✓"),
@@ -1138,7 +1152,7 @@ fn real_main() -> Result<ExitCode> {
             verbose,
         } => {
             let report = scan_repo(&path)?;
-            let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+            let prev = peek_previous_repo_approval(&store_path, &report.repo_root);
             print_scan_report(&report, prev.as_ref(), verbose);
             if report.high_count() > 0 && !force {
                 bail!(
@@ -1385,6 +1399,7 @@ mod tests {
                 approved_at_unix: now_unix(),
                 sign_mode: SignMode::Unsigned,
                 files: scan.files,
+                permissions: std::collections::BTreeMap::new(),
             },
         );
         save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
@@ -1527,6 +1542,7 @@ mod tests {
                 approved_at_unix: 1,
                 sign_mode: SignMode::Unsigned,
                 files: stale_files,
+                permissions: std::collections::BTreeMap::new(),
             },
         );
         save_and_sign(
