@@ -183,7 +183,7 @@ pub fn gpg_keyring_path_for(store_path: &Path) -> PathBuf {
 
 fn export_gpg_keyring(store_path: &Path, gpg_key: Option<&str>) -> Result<()> {
     let mut cmd = Command::new("gpg");
-    cmd.args(["--batch", "--no-armor", "--export"]);
+    cmd.args(["--batch", "--no-autostart", "--no-armor", "--export"]);
     if let Some(k) = gpg_key {
         cmd.arg(k);
     }
@@ -198,6 +198,17 @@ fn export_gpg_keyring(store_path: &Path, gpg_key: Option<&str>) -> Result<()> {
     fs::rename(&tmp, &dst)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dst.display()))?;
     Ok(())
+}
+
+/// Release GnuPG's `scdaemon` smartcard reader lock after OpenPGP signing so a YubiKey shared
+/// with PIV (`ssh-agent` PKCS#11 / `pcscd`) stays immediately usable for `git push` and `ssh`.
+fn release_gpg_scdaemon() {
+    let _ = Command::new("gpgconf")
+        .args(["--kill", "scdaemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Verify a detached GPG signature without touching `gpg-agent`, `scdaemon` / smartcards,
@@ -477,6 +488,7 @@ pub fn save_and_sign(
                 }
             };
             if !status.success() {
+                release_gpg_scdaemon();
                 let _ = fs::remove_file(&tmp);
                 let _ = fs::remove_file(&sig_tmp);
                 bail!("gpg signing failed with status {status}");
@@ -488,6 +500,7 @@ pub fn save_and_sign(
             // Export public key(s) next to the store so `gpgv` can verify agent-free
             // even on GnuPG 2.4 `keyboxd` systems (avoids touching scdaemon / smartcards).
             let _ = export_gpg_keyring(store_path, gpg_key);
+            release_gpg_scdaemon();
         }
         SignMode::Ssh => {
             let key = match ssh_key {
