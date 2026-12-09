@@ -4,6 +4,7 @@ mod install;
 mod scanner;
 mod slab_backend;
 mod store;
+mod ui;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -29,6 +30,7 @@ use crate::store::{
     ApprovalStore, ApprovedRoot, FileChange, RepoApproval, SignMode, default_store_path,
     diff_against_approval, load_verified, now_unix, resolve_approved_root, save_and_sign,
 };
+use crate::ui::{Style, print_scan_report};
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +73,9 @@ enum Cmd {
         /// CI / PR gate mode: exit non-zero if HIGH findings or repo hooks are present
         #[arg(long)]
         ci: bool,
+        /// Show all individual BLAKE3 file hashes and un-truncated CLI/host lists
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Remove stale/deleted repository & worktree paths from the approval store and re-sign it
     Prune {
@@ -131,6 +136,9 @@ enum Cmd {
         /// Repository scope for `--push` (default: normalized `origin` git remote slug `"github.com/owner/repo"`, else canonical path)
         #[arg(long)]
         scope: Option<String>,
+        /// Show all individual BLAKE3 file hashes and un-truncated CLI/host lists
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Scan a repository's agent config files and push BLAKE3 pins to `agent-taint-cloud` (`POST /api/v1/gate-pins`)
     Push {
@@ -149,6 +157,9 @@ enum Cmd {
         /// Allow pushing even when HIGH severity static findings are present
         #[arg(long)]
         force: bool,
+        /// Show all individual BLAKE3 file hashes and un-truncated CLI/host lists
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Verify a repository's agent config against local signed approvals and/or an experimental Slab policy feed
     Check {
@@ -182,6 +193,9 @@ enum Cmd {
         /// Suppress output when verification passes (failures still print diagnostics)
         #[arg(long, short = 'q')]
         quiet: bool,
+        /// Show all individual BLAKE3 file hashes and un-truncated CLI/host lists
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Run `check` first and execute `<command>` only if verification passes
     Run {
@@ -313,49 +327,13 @@ enum HookHarness {
     Agy,
 }
 
-fn print_scan(report: &ScanReport) {
-    println!("Repo: {}", report.repo_root);
-    println!("Agent config files ({}):", report.files.len());
-    for (path, hash) in &report.files {
-        let short = if hash.len() > 16 { &hash[..16] } else { hash };
-        println!("  {short}…  {path}");
-    }
-    if report.findings.is_empty() {
-        println!("Static findings: none");
-    } else {
-        println!("Static findings ({}):", report.findings.len());
-        for f in &report.findings {
-            println!("  [{}] {} ({}): {}", f.severity, f.file, f.rule, f.message);
-        }
-    }
-    if !report.skills.is_empty() {
-        println!("Skill profiles ({}):", report.skills.len());
-        for s in &report.skills {
-            let caps = if s.capabilities.is_empty() {
-                "read-only".to_string()
-            } else {
-                s.capabilities.join(", ")
-            };
-            let mut extras = Vec::new();
-            if !s.clis.is_empty() {
-                extras.push(format!("clis: {}", s.clis.join(", ")));
-            }
-            if !s.hosts.is_empty() {
-                extras.push(format!("hosts: {}", s.hosts.join(", ")));
-            }
-            if extras.is_empty() {
-                println!("  [{:<6}] {}  caps: {}", s.risk, s.name, caps);
-            } else {
-                println!(
-                    "  [{:<6}] {}  caps: {}  ({})",
-                    s.risk,
-                    s.name,
-                    caps,
-                    extras.join("; ")
-                );
-            }
-        }
-    }
+fn peek_previous_repo_files(
+    store_path: &Path,
+    repo_root: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let raw = fs::read_to_string(store_path).ok()?;
+    let parsed: ApprovalStore = serde_json::from_str(&raw).ok()?;
+    parsed.repos.get(repo_root).map(|r| r.files.clone())
 }
 
 struct CheckOpts<'a> {
@@ -373,6 +351,7 @@ struct CheckOpts<'a> {
     record: bool,
     wallet: Option<&'a Path>,
     quiet: bool,
+    verbose: bool,
     slab_cfg: &'a SlabConfig,
 }
 
@@ -696,16 +675,22 @@ fn run_check(opts: &CheckOpts<'_>) -> Result<bool> {
     let outcome = evaluate_check(opts)?;
 
     if !opts.quiet {
-        print_scan(&outcome.report);
+        let st = Style::stdout();
+        let prev = peek_previous_repo_files(opts.store_path, &outcome.report.repo_root);
+        print_scan_report(&outcome.report, prev.as_ref(), opts.verbose);
+        println!();
+        println!("{}", st.section("Verification Verdict"));
         for line in &outcome.header_lines {
-            println!("{line}");
+            println!("  {line}");
         }
-        if opts.policy_feed.is_none() {
-            println!();
-        }
-        println!("{}", outcome.summary);
+        let icon = if outcome.ok {
+            st.green("✓")
+        } else {
+            st.red_bold("✗")
+        };
+        println!("  {icon} {}", st.bold(&outcome.summary));
         for d in &outcome.details {
-            println!("{d}");
+            println!("  {d}");
         }
     } else if !outcome.ok {
         eprintln!("{}", outcome.summary);
@@ -808,6 +793,7 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
         record: false,
         wallet: None,
         quiet: true,
+        verbose: false,
         slab_cfg: opts.slab_cfg,
     };
 
@@ -920,12 +906,18 @@ fn real_main() -> Result<ExitCode> {
     };
 
     match cli.command {
-        Cmd::Scan { path, json, ci } => {
+        Cmd::Scan {
+            path,
+            json,
+            ci,
+            verbose,
+        } => {
             let report = scan_repo(&path)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print_scan(&report);
+                let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+                print_scan_report(&report, prev.as_ref(), verbose);
             }
             if ci {
                 let high = report.high_count();
@@ -1019,14 +1011,18 @@ fn real_main() -> Result<ExitCode> {
                     store.allowed_guard_hashes.push(h);
                 }
             }
+            let st = Style::stdout();
+            println!("{}", st.section("Refresh Runtime Guards"));
             println!(
-                "Re-pinning agent-taint: binary and {} Claude Code hook(s), {} plugin file(s)",
+                "  {} Guard pins   agent-taint binary · {} Claude Code hook(s) · {} plugin file(s)",
+                st.green("✓"),
                 guard.claude_hooks.len(),
                 guard.plugin_files.len()
             );
             if !store.allowed_guard_hashes.is_empty() {
                 println!(
-                    "Pre-approved upgrade binary hashes: {}",
+                    "  {} Pre-approved {} upgrade binary hash(es)",
+                    st.green("✓"),
                     store.allowed_guard_hashes.len()
                 );
             }
@@ -1039,8 +1035,10 @@ fn real_main() -> Result<ExitCode> {
                 ssh_key.as_deref(),
             )?;
             println!(
-                "Refreshed runtime guard pins and re-signed {} (mode: {sign})",
-                store_path.display()
+                "  {} Re-signed    {} (mode: {})",
+                st.green("✓"),
+                store_path.display(),
+                st.bold(&sign.to_string())
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -1054,9 +1052,11 @@ fn real_main() -> Result<ExitCode> {
             server,
             token,
             scope,
+            verbose,
         } => {
             let report = scan_repo(&path)?;
-            print_scan(&report);
+            let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+            print_scan_report(&report, prev.as_ref(), verbose);
             if report.high_count() > 0 && !force {
                 bail!(
                     "refusing to approve: {} HIGH severity finding(s) detected (review and pass --force if intentional)",
@@ -1064,12 +1064,17 @@ fn real_main() -> Result<ExitCode> {
                 );
             }
 
+            let st = Style::stdout();
+            println!();
+            println!("{}", st.section("Approval Summary"));
+
             let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             store.version = 1;
             let guard = guards::snapshot(&install::home_dir()?);
             if guard.is_installed() {
                 println!(
-                    "Pinning agent-taint: binary and {} Claude Code hook(s), {} plugin file(s)",
+                    "  {} Guard pins   agent-taint binary · {} Claude Code hook(s) · {} plugin file(s)",
+                    st.green("✓"),
                     guard.claude_hooks.len(),
                     guard.plugin_files.len()
                 );
@@ -1097,10 +1102,11 @@ fn real_main() -> Result<ExitCode> {
                 ssh_key.as_deref(),
             )?;
             println!(
-                "\nApproved {} file(s) for {} (mode: {sign}, store: {})",
-                report.files.len(),
-                report.repo_root,
-                store_path.display()
+                "  {} Approved     {} file(s) signed ({}) → {}",
+                st.green("✓"),
+                st.bold(&report.files.len().to_string()),
+                st.bold(&sign.to_string()),
+                st.dim(&store_path.display().to_string())
             );
 
             if push {
@@ -1114,8 +1120,11 @@ fn real_main() -> Result<ExitCode> {
                     &cloud_cfg_path,
                 )?;
                 println!(
-                    "Pushed {} gate pin(s) for scope `{}` to {}/api/v1/gate-pins",
-                    pushed.count, pushed.scope, pushed.server
+                    "  {} Cloud pins   pushed {} pin(s) for `{}` → {}/api/v1/gate-pins",
+                    st.green("✓"),
+                    pushed.count,
+                    st.bold(&pushed.scope),
+                    pushed.server
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -1126,15 +1135,18 @@ fn real_main() -> Result<ExitCode> {
             token,
             scope,
             force,
+            verbose,
         } => {
             let report = scan_repo(&path)?;
-            print_scan(&report);
+            let prev = peek_previous_repo_files(&store_path, &report.repo_root);
+            print_scan_report(&report, prev.as_ref(), verbose);
             if report.high_count() > 0 && !force {
                 bail!(
                     "refusing to push: {} HIGH severity finding(s) detected (review and pass --force if intentional)",
                     report.high_count()
                 );
             }
+            let st = Style::stdout();
             let cloud_cfg_path = default_cloud_config_path()?;
             let pushed = push_gate_pins(
                 &path,
@@ -1144,9 +1156,14 @@ fn real_main() -> Result<ExitCode> {
                 scope.as_deref(),
                 &cloud_cfg_path,
             )?;
+            println!();
+            println!("{}", st.section("Cloud Gate Pins"));
             println!(
-                "\nPushed {} gate pin(s) for scope `{}` to {}/api/v1/gate-pins",
-                pushed.count, pushed.scope, pushed.server
+                "  {} Pushed {} gate pin(s) for scope `{}` → {}/api/v1/gate-pins",
+                st.green("✓"),
+                pushed.count,
+                st.bold(&pushed.scope),
+                pushed.server
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -1161,6 +1178,7 @@ fn real_main() -> Result<ExitCode> {
             record,
             wallet,
             quiet,
+            verbose,
         } => {
             let ok = run_check(&CheckOpts {
                 path: &path,
@@ -1177,6 +1195,7 @@ fn real_main() -> Result<ExitCode> {
                 record,
                 wallet: wallet.as_deref(),
                 quiet,
+                verbose,
                 slab_cfg: &slab_cfg,
             })?;
             Ok(if ok {
@@ -1214,6 +1233,7 @@ fn real_main() -> Result<ExitCode> {
                 record,
                 wallet: wallet.as_deref(),
                 quiet: !verbose,
+                verbose,
                 slab_cfg: &slab_cfg,
             })?;
             if !ok {
@@ -1282,6 +1302,7 @@ fn real_main() -> Result<ExitCode> {
                 record: false,
                 wallet: None,
                 quiet: true,
+                verbose: false,
                 slab_cfg: &slab_cfg,
             },
             audit,
@@ -1387,6 +1408,7 @@ mod tests {
             record: false,
             wallet: None,
             quiet: true,
+            verbose: false,
             slab_cfg: &slab_cfg,
         };
 
@@ -1484,6 +1506,7 @@ mod tests {
             record: false,
             wallet: None,
             quiet: true,
+            verbose: false,
             slab_cfg: &slab_cfg,
         };
         let out1 = evaluate_check(&missing_local_opts).unwrap();
