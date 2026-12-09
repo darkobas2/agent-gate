@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::permissions::{DeclaredPermissions, parse_declared_permissions};
+
 /// Single files at repo root that control AI coding hosts.
 const ROOT_FILES: &[&str] = &[
     "CLAUDE.md",
@@ -112,6 +114,9 @@ pub struct ScanReport {
     /// Static capability profiles extracted from skill/agent markdown files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillProfile>,
+    /// Validated runtime `agent-taint` grants declared per file (`tools`, `destinations`, `mcps`, `gh_api`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, DeclaredPermissions>,
 }
 
 impl ScanReport {
@@ -131,6 +136,7 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
     let mut findings = Vec::new();
     let mut mcp_servers = Vec::new();
     let mut skills = Vec::new();
+    let mut permissions = BTreeMap::new();
     let mut has_hooks = false;
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -227,6 +233,20 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
                 });
             }
             check_text_patterns(&rel, text, &mut findings);
+            if is_permission_manifest_candidate(&rel) {
+                let parsed_perms = parse_declared_permissions(text);
+                for err in parsed_perms.errors {
+                    findings.push(Finding {
+                        severity: Severity::High,
+                        file: rel.clone(),
+                        rule: "invalid-permission-grant".into(),
+                        message: err,
+                    });
+                }
+                if !parsed_perms.permissions.is_empty() {
+                    permissions.insert(rel.clone(), parsed_perms.permissions);
+                }
+            }
             if is_skill_file(&rel) {
                 skills.push(profile_skill(&rel, text));
             }
@@ -240,7 +260,27 @@ pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
         has_hooks,
         findings,
         skills,
+        permissions,
     })
+}
+
+fn is_permission_manifest_candidate(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".json")
+        || lower.ends_with(".jsonc")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".py")
+        || lower.ends_with(".js")
+        || lower.ends_with(".ts")
+        || lower == ".envrc"
+    {
+        return false;
+    }
+    lower.ends_with(".md")
+        || lower.ends_with(".mdc")
+        || lower == ".cursorrules"
+        || lower == ".windsurfrules"
+        || is_skill_file(rel)
 }
 
 fn collect_dir(

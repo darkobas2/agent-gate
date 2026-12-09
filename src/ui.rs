@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
+use crate::permissions::GrantScope;
 use crate::scanner::{Finding, ScanReport, Severity, SkillProfile};
-use crate::store::FileChange;
+use crate::store::{FileChange, RepoApproval};
 
 /// Zero-dependency ANSI terminal styling helper.
 /// Automatically disables ANSI escapes when stdout is not a TTY or `NO_COLOR` is set.
@@ -250,10 +251,12 @@ fn diff_file_maps(
 /// Format a full scan / approve report into lines so both stdout printing and unit tests can inspect it.
 pub fn render_scan_report(
     report: &ScanReport,
-    prev_approved_files: Option<&BTreeMap<String, String>>,
+    prev_approval: Option<&RepoApproval>,
     verbose: bool,
     st: Style,
 ) -> Vec<String> {
+    let prev_approved_files = prev_approval.map(|a| &a.files);
+    let prev_permissions = prev_approval.map(|a| &a.permissions);
     let mut out = Vec::new();
 
     // 1. Header
@@ -596,16 +599,70 @@ pub fn render_scan_report(
         }
     }
 
+    // 6. Declared Runtime Grants for `agent-taint` (`tools`, `destinations`, `mcps`, `gh_api`)
+    let had_prev_perms = prev_permissions.is_some_and(|m| !m.is_empty());
+    if !report.permissions.is_empty() || had_prev_perms {
+        out.push(String::new());
+        out.push(st.section(&format!(
+            "Declared Runtime Grants · agent-taint ({} file(s))",
+            report.permissions.len()
+        )));
+        for (file, perms) in &report.permissions {
+            let status_badge = match prev_permissions.and_then(|m| m.get(file)) {
+                None if prev_permissions.is_some() => format!(" {}", st.green("[+ NEW]")),
+                Some(old) if old != perms => format!(" {}", st.yellow("[~ CHANGED]")),
+                _ => String::new(),
+            };
+            let scope_tag = match perms.scope {
+                GrantScope::Repo => st.dim("(scope: repo)"),
+                GrantScope::Skill => st.cyan("(scope: active-skill)"),
+            };
+            out.push(format!("  {} {}{}", st.bold(file), scope_tag, status_badge));
+            render_grant_items(&mut out, "destinations", &perms.destinations, verbose, st);
+            render_grant_items(&mut out, "mcps        ", &perms.mcps, verbose, st);
+            render_grant_items(&mut out, "tools       ", &perms.tools, verbose, st);
+            render_grant_items(&mut out, "gh_api      ", &perms.gh_api, verbose, st);
+        }
+        if let Some(prev_map) = prev_permissions {
+            for old_file in prev_map.keys() {
+                if !report.permissions.contains_key(old_file) {
+                    out.push(format!(
+                        "  {} {}",
+                        st.red("- REMOVED GRANTS"),
+                        st.dim(old_file)
+                    ));
+                }
+            }
+        }
+    }
+
     out
+}
+
+fn render_grant_items(
+    out: &mut Vec<String>,
+    label: &str,
+    items: &[String],
+    verbose: bool,
+    st: Style,
+) {
+    if items.is_empty() {
+        return;
+    }
+    out.push(format!(
+        "    {}  {}",
+        st.cyan(label),
+        summarize_list(items, 6, verbose)
+    ));
 }
 
 pub fn print_scan_report(
     report: &ScanReport,
-    prev_approved_files: Option<&BTreeMap<String, String>>,
+    prev_approval: Option<&RepoApproval>,
     verbose: bool,
 ) {
     let st = Style::stdout();
-    for line in render_scan_report(report, prev_approved_files, verbose, st) {
+    for line in render_scan_report(report, prev_approval, verbose, st) {
         println!("{line}");
     }
 }
@@ -613,6 +670,7 @@ pub fn print_scan_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permissions::DeclaredPermissions;
     use crate::scanner::{Finding, ScanReport, Severity, SkillProfile};
 
     #[test]
@@ -630,8 +688,26 @@ mod tests {
             );
         }
 
-        let mut prev = files.clone();
-        prev.insert("CLAUDE.md".into(), "ff".repeat(32));
+        let mut prev_files = files.clone();
+        prev_files.insert("CLAUDE.md".into(), "ff".repeat(32));
+        let prev = RepoApproval {
+            approved_at_unix: 1,
+            sign_mode: crate::store::SignMode::Gpg,
+            files: prev_files,
+            permissions: BTreeMap::new(),
+        };
+
+        let mut permissions = BTreeMap::new();
+        permissions.insert(
+            ".claude/skills/deploy/SKILL.md".into(),
+            DeclaredPermissions {
+                scope: GrantScope::Skill,
+                tools: vec!["helm list".into(), "kubectl get".into()],
+                destinations: vec!["alerta.datafund.io".into()],
+                mcps: vec!["grafana".into()],
+                gh_api: Vec::new(),
+            },
+        );
 
         let report = ScanReport {
             repo_root: "/work/swarm".into(),
@@ -670,10 +746,15 @@ mod tests {
                     hosts: Vec::new(),
                 },
             ],
+            permissions,
         };
 
         let lines = render_scan_report(&report, Some(&prev), false, Style::plain());
         let joined = lines.join("\n");
+
+        assert!(joined.contains("Declared Runtime Grants · agent-taint (1 file(s))"));
+        assert!(joined.contains("alerta.datafund.io"));
+        assert!(joined.contains("grafana"));
 
         assert!(joined.contains("Changes Since Last Approval (1 changed)"));
         assert!(joined.contains("~ MODIFIED"));

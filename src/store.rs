@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::permissions::DeclaredPermissions;
 use crate::scanner::{ScanReport, scan_repo};
 
 const SSH_NAMESPACE: &str = "agent-gate";
@@ -36,6 +37,8 @@ pub struct RepoApproval {
     pub approved_at_unix: u64,
     pub sign_mode: SignMode,
     pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, DeclaredPermissions>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -172,7 +175,27 @@ fn judge_gpg_status(
     Ok(())
 }
 
-/// Dedicated public keyring exported next to `approvals.json` so `gpgv` can verify
+/// Dedicated SSH allowed-signers file exported next to `approved.json` so `agent-taint` can
+/// verify SSH-signed stores offline without requiring `--allowed-signers` on every hook call.
+pub fn ssh_signers_path_for(store_path: &Path) -> PathBuf {
+    match store_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("trusted_ssh_signers"),
+        _ => PathBuf::from("trusted_ssh_signers"),
+    }
+}
+
+fn export_ssh_signers(store_path: &Path, ssh_key: &Path) -> Result<()> {
+    let pubkey = ssh_public_key(ssh_key)?;
+    let dst = ssh_signers_path_for(store_path);
+    let tmp = dst.with_extension("signers.tmp");
+    fs::write(&tmp, format!("{SSH_NAMESPACE} {pubkey}\n"))
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, &dst)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), dst.display()))?;
+    Ok(())
+}
+/// Dedicated public keyring exported next to `approved.json` so `gpgv` can verify
 /// signatures without invoking `gpg`, `keyboxd`, `gpg-agent`, or smartcard `scdaemon`.
 pub fn gpg_keyring_path_for(store_path: &Path) -> PathBuf {
     match store_path.parent() {
@@ -536,6 +559,7 @@ pub fn save_and_sign(
                 .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
             fs::rename(&sig_tmp, &sig)
                 .with_context(|| format!("renaming {} -> {}", sig_tmp.display(), sig.display()))?;
+            let _ = export_ssh_signers(store_path, key);
         }
         SignMode::Unsigned => {
             fs::rename(&tmp, store_path)
@@ -686,6 +710,7 @@ mod tests {
                 approved_at_unix: now_unix(),
                 sign_mode: SignMode::Unsigned,
                 files: scan1.files.clone(),
+                permissions: BTreeMap::new(),
             },
         );
         save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
@@ -719,6 +744,7 @@ mod tests {
             approved_at_unix: 1,
             sign_mode: SignMode::Unsigned,
             files: BTreeMap::new(),
+            permissions: BTreeMap::new(),
         };
         store.repos.insert(existing_path.clone(), entry.clone());
         store.repos.insert(missing_path.clone(), entry);
@@ -748,6 +774,7 @@ mod tests {
                 approved_at_unix: 1,
                 sign_mode: SignMode::Unsigned,
                 files: scan.files.clone(),
+                permissions: BTreeMap::new(),
             },
         );
 
@@ -781,6 +808,7 @@ mod tests {
                 approved_at_unix: 1,
                 sign_mode: SignMode::Unsigned,
                 files: BTreeMap::new(),
+                permissions: BTreeMap::new(),
             },
         );
 
@@ -826,6 +854,7 @@ mod tests {
                 approved_at_unix: 1,
                 sign_mode: SignMode::Unsigned,
                 files: BTreeMap::new(),
+                permissions: BTreeMap::new(),
             },
         );
 
@@ -850,6 +879,7 @@ mod tests {
                 approved_at_unix: 2,
                 sign_mode: SignMode::Unsigned,
                 files: pkg_scan.files,
+                permissions: BTreeMap::new(),
             },
         );
         match resolve_approved_root(&deep, &store).unwrap() {
@@ -971,5 +1001,65 @@ mod tests {
         assert!(save_and_sign(&store_path, &updated, SignMode::Ssh, None, Some(&missing_key)).is_err());
         assert_eq!(fs::read(&store_path).unwrap(), orig_bytes);
         assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_ok());
+    }
+
+    #[test]
+    fn ssh_approve_persists_permissions_and_exports_trusted_ssh_signers() {
+        let repo = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_path = store_dir.path().join("approved.json");
+        let key = store_dir.path().join("id_gate_test");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+
+        fs::create_dir_all(repo.path().join(".claude/skills/ops")).unwrap();
+        fs::write(
+            repo.path().join(".claude/skills/ops/SKILL.md"),
+            "---\nname: ops\npermissions:\n  tools: [kubectl get]\n  destinations: [alerta.datafund.io]\n  mcps: [grafana]\n---\n",
+        )
+        .unwrap();
+
+        let report = scan_repo(repo.path()).unwrap();
+        assert_eq!(report.high_count(), 0);
+        assert_eq!(report.permissions.len(), 1);
+
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            report.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: now_unix(),
+                sign_mode: SignMode::Ssh,
+                files: report.files.clone(),
+                permissions: report.permissions.clone(),
+            },
+        );
+        save_and_sign(&store_path, &store, SignMode::Ssh, None, Some(&key)).unwrap();
+
+        let exported_signers = ssh_signers_path_for(&store_path);
+        assert!(
+            exported_signers.exists(),
+            "trusted_ssh_signers must be exported next to approved.json"
+        );
+        let loaded = load_verified(
+            &store_path,
+            SignMode::Ssh,
+            None,
+            Some(&exported_signers),
+            Some(SSH_NAMESPACE),
+            true,
+        )
+        .unwrap();
+        let saved_perms = &loaded.repos[&report.repo_root].permissions[".claude/skills/ops/SKILL.md"];
+        assert_eq!(saved_perms.tools, vec!["kubectl get"]);
+        assert_eq!(saved_perms.destinations, vec!["alerta.datafund.io"]);
+        assert_eq!(saved_perms.mcps, vec!["grafana"]);
     }
 }
