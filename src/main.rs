@@ -7,6 +7,7 @@ mod slab_backend;
 mod store;
 mod ui;
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -22,7 +23,10 @@ use crate::cloud_pins::{
     resolve_org_check_root, verify_repo_against_org_pins,
 };
 use crate::install::{Harness, install_harness};
-use crate::scanner::{ScanReport, scan_repo};
+use crate::scanner::{
+    ScanReport, discover_recursive_targets, has_agent_config_candidates, scan_repo,
+    should_skip_walk_dir,
+};
 use crate::slab_backend::{
     SlabConfig, check_against_policy, fetch_policy_feed, policy_from_scan, publish_policy_feed,
     record_boot_attestation,
@@ -108,11 +112,14 @@ enum Cmd {
         #[arg(long = "allow-hash")]
         allow_hashes: Vec<String>,
     },
-    /// Approve the current repository's agent config hashes in the local store
+    /// Approve one or more repositories' agent config hashes in the local store
     Approve {
-        /// Repository path (default: current directory)
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        /// Repository path(s) or `<dir>/**` recursive pattern (default: current directory)
+        #[arg(default_value = ".", value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Recursively discover and approve nested `.git` repositories and config-bearing subdirectories in one signature
+        #[arg(long, short = 'r')]
+        recursive: bool,
         /// How to sign the local approval store (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         sign: SignMode,
@@ -361,11 +368,7 @@ fn format_file_change(c: &FileChange) -> String {
     }
 }
 
-fn try_org_pins(
-    repo_root: &Path,
-    report: &ScanReport,
-    opts: &CheckOpts<'_>,
-) -> OrgPinOutcome {
+fn try_org_pins(repo_root: &Path, report: &ScanReport, opts: &CheckOpts<'_>) -> OrgPinOutcome {
     let Some(org_pins) = opts.org_pins_path else {
         return OrgPinOutcome::NotConfigured;
     };
@@ -401,6 +404,152 @@ fn append_org_pin_diagnostics(outcome: &OrgPinOutcome, details: &mut Vec<String>
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GlobArg {
+    Plain(PathBuf),
+    OneLevel(PathBuf),
+    Recursive(PathBuf),
+}
+
+fn parse_glob_arg(raw: &Path) -> GlobArg {
+    let s = raw.to_string_lossy();
+    let trimmed = if s == "/" || s == "\\" {
+        s.as_ref()
+    } else {
+        s.trim_end_matches(['/', '\\'])
+    };
+
+    if trimmed == "**" {
+        return GlobArg::Recursive(PathBuf::from("."));
+    }
+    if trimmed == "*" {
+        return GlobArg::OneLevel(PathBuf::from("."));
+    }
+    if let Some(prefix) = trimmed
+        .strip_suffix("/**")
+        .or_else(|| trimmed.strip_suffix(r"\**"))
+    {
+        let base = if prefix.is_empty() { "/" } else { prefix };
+        return GlobArg::Recursive(PathBuf::from(base));
+    }
+    if let Some(prefix) = trimmed
+        .strip_suffix("/*")
+        .or_else(|| trimmed.strip_suffix(r"\*"))
+    {
+        let base = if prefix.is_empty() { "/" } else { prefix };
+        return GlobArg::OneLevel(PathBuf::from(base));
+    }
+    GlobArg::Plain(raw.to_path_buf())
+}
+
+struct ResolvedApproveTargets {
+    targets: Vec<PathBuf>,
+    skipped_files: usize,
+}
+
+fn resolve_approve_targets(
+    raw_paths: &[PathBuf],
+    recursive: bool,
+) -> Result<ResolvedApproveTargets> {
+    let multi = raw_paths.len() > 1;
+    let mut targets = BTreeSet::new();
+    let mut skipped_files = 0usize;
+
+    for raw in raw_paths {
+        match parse_glob_arg(raw) {
+            GlobArg::Recursive(base) => {
+                for dir in discover_recursive_targets(&base)? {
+                    targets.insert(dir);
+                }
+            }
+            GlobArg::OneLevel(base) => {
+                if recursive {
+                    for dir in discover_recursive_targets(&base)? {
+                        targets.insert(dir);
+                    }
+                } else {
+                    let canon_base = fs::canonicalize(&base)
+                        .with_context(|| format!("cannot resolve repo path {}", base.display()))?;
+                    if !canon_base.is_dir() {
+                        bail!("repo path {} is not a directory", canon_base.display());
+                    }
+                    targets.insert(canon_base.clone());
+                    for entry in fs::read_dir(&canon_base)
+                        .with_context(|| format!("reading directory {}", canon_base.display()))?
+                    {
+                        let entry = entry?;
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_dir() {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        if should_skip_walk_dir(&canon_base, &name.to_string_lossy()) {
+                            continue;
+                        }
+                        if let Ok(canon_child) = fs::canonicalize(entry.path()) {
+                            targets.insert(canon_child);
+                        }
+                    }
+                }
+            }
+            GlobArg::Plain(p) => {
+                if multi {
+                    // Unquoted shell globs (`dir/*` or `dir/**` in bash) expand to both files
+                    // and directories (and potentially dangling symlinks). Skip non-directories
+                    // while preserving the enclosing workspace root if it contains agent configs.
+                    match fs::metadata(&p) {
+                        Ok(m) if m.is_dir() => {}
+                        Ok(_) => {
+                            skipped_files += 1;
+                            let parent = p
+                                .parent()
+                                .filter(|par| !par.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                            if has_agent_config_candidates(parent)
+                                && let Ok(canon_parent) = fs::canonicalize(parent)
+                                && canon_parent.is_dir()
+                            {
+                                targets.insert(canon_parent);
+                            }
+                            continue;
+                        }
+                        Err(_) if p.symlink_metadata().is_ok() => {
+                            // Dangling symlink matched by shell glob expansion.
+                            skipped_files += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("cannot resolve repo path {}", p.display())
+                            });
+                        }
+                    }
+                }
+
+                if recursive {
+                    for dir in discover_recursive_targets(&p)? {
+                        targets.insert(dir);
+                    }
+                } else {
+                    let canon = fs::canonicalize(&p)
+                        .with_context(|| format!("cannot resolve repo path {}", p.display()))?;
+                    if !canon.is_dir() {
+                        bail!("repo path {} is not a directory", canon.display());
+                    }
+                    targets.insert(canon);
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedApproveTargets {
+        targets: targets.into_iter().collect(),
+        skipped_files,
+    })
+}
+
 struct CheckOutcome {
     report: ScanReport,
     ok: bool,
@@ -422,11 +571,18 @@ fn guard_changes(store: &ApprovalStore) -> Option<Vec<String>> {
 }
 
 fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
+    evaluate_check_with_targets(opts, &[])
+}
+
+fn evaluate_check_with_targets(
+    opts: &CheckOpts<'_>,
+    extra_targets: &[PathBuf],
+) -> Result<CheckOutcome> {
     let mut header_lines = Vec::new();
     let mut details = Vec::new();
-    let report;
-    let ok;
-    let summary;
+    let mut report;
+    let mut ok;
+    let mut summary;
 
     if let Some(feed) = opts.policy_feed {
         report = scan_repo(opts.path)?;
@@ -655,6 +811,95 @@ fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
                             }
                         }
                     }
+
+                    // When invoked as a PreToolUse hook with tool target paths inside this
+                    // approved workspace, verify those subdirectories against the same loaded
+                    // store so newly appeared `.git` repos or unapproved nested `CLAUDE.md` dirs
+                    // cannot be read while `cwd` remains at the parent workspace root.
+                    if ok && !extra_targets.is_empty() {
+                        let target_dirs =
+                            resolve_scoped_target_dirs(&canon_path, &root, extra_targets);
+                        let mut verified_roots = BTreeSet::new();
+                        verified_roots.insert(root.clone());
+
+                        for target_dir in target_dirs {
+                            match resolve_approved_root(&target_dir, &store)? {
+                                ApprovedRoot::NotApproved => {}
+                                ApprovedRoot::NestedGitRepo {
+                                    nested_root,
+                                    ancestor,
+                                } => {
+                                    let sub_rep = scan_repo(&nested_root)?;
+                                    let org_outcome = try_org_pins(&nested_root, &sub_rep, opts);
+                                    if !matches!(org_outcome, OrgPinOutcome::Approved { .. }) {
+                                        report = sub_rep;
+                                        ok = false;
+                                        summary = format!(
+                                            "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
+                                            nested_root.display(),
+                                            ancestor.display(),
+                                            nested_root.display()
+                                        );
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                        break;
+                                    }
+                                }
+                                ApprovedRoot::SubdirHasConfigs {
+                                    subdir,
+                                    ancestor,
+                                    files,
+                                } => {
+                                    let sub_rep = scan_repo(&subdir)?;
+                                    let org_outcome = try_org_pins(&subdir, &sub_rep, opts);
+                                    if !matches!(org_outcome, OrgPinOutcome::Approved { .. }) {
+                                        report = sub_rep;
+                                        ok = false;
+                                        summary = format!(
+                                            "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
+                                            subdir.display(),
+                                            ancestor.display(),
+                                            files.join(", "),
+                                            subdir.display()
+                                        );
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                        break;
+                                    }
+                                }
+                                ApprovedRoot::Approved {
+                                    root: sub_root,
+                                    approval: sub_approval,
+                                } => {
+                                    if verified_roots.insert(sub_root.clone()) {
+                                        let sub_rep = scan_repo(&sub_root)?;
+                                        let diff = diff_against_approval(&sub_rep, sub_approval);
+                                        if !diff.is_clean() {
+                                            let org_outcome =
+                                                try_org_pins(&sub_root, &sub_rep, opts);
+                                            if !matches!(org_outcome, OrgPinOutcome::Approved { .. })
+                                            {
+                                                report = sub_rep;
+                                                ok = false;
+                                                summary = format!(
+                                                    "Local approval ({}): FAIL ({} change(s) detected in {})",
+                                                    opts.verify,
+                                                    diff.changes.len(),
+                                                    sub_root.display()
+                                                );
+                                                details.extend(
+                                                    diff.changes.iter().map(format_file_change),
+                                                );
+                                                append_org_pin_diagnostics(
+                                                    &org_outcome,
+                                                    &mut details,
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -773,9 +1018,132 @@ fn append_gate_audit(store_path: &Path, harness: HookHarness, path: &Path, msg: 
     }
 }
 
+fn extract_hook_target_paths(payload: &Value) -> Vec<PathBuf> {
+    let parsed_str_obj: Option<Value>;
+    let tool_args = match payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("parameters"))
+        .or_else(|| payload.get("arguments"))
+    {
+        Some(Value::Object(_)) => payload
+            .get("tool_input")
+            .or_else(|| payload.get("toolInput"))
+            .or_else(|| payload.get("parameters"))
+            .or_else(|| payload.get("arguments")),
+        Some(Value::String(s)) => {
+            parsed_str_obj = serde_json::from_str::<Value>(s).ok();
+            parsed_str_obj.as_ref().filter(|v| v.is_object())
+        }
+        _ => None,
+    };
+
+    let Some(args) = tool_args else {
+        return Vec::new();
+    };
+
+    let mut raw_strings: Vec<&str> = Vec::new();
+    for key in [
+        "file_path",
+        "filePath",
+        "file",
+        "path",
+        "Path",
+        "SearchPath",
+        "SearchDirectory",
+        "DirectoryPath",
+        "AbsolutePath",
+        "TargetFile",
+        "notebook_path",
+        "directory",
+        "dir",
+        "cwd",
+        "workdir",
+        "working_directory",
+        "WorkingDirectory",
+    ] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            raw_strings.push(s);
+        }
+    }
+    for key in ["paths", "files", "file_paths"] {
+        if let Some(arr) = args.get(key).and_then(|v| v.as_array()) {
+            for elem in arr {
+                if let Some(s) = elem.as_str() {
+                    raw_strings.push(s);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for raw in raw_strings {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains("://") {
+            continue;
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Ok(home) = install::home_dir()
+        {
+            home.join(rest)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if !out.contains(&expanded) {
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+/// Resolve tool target paths (files, directories, globs, or not-yet-created files) into unique
+/// canonicalized existing directories strictly inside `approved_root`.
+fn resolve_scoped_target_dirs(
+    canon_cwd: &Path,
+    approved_root: &Path,
+    extra_targets: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for raw in extra_targets {
+        let joined = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            canon_cwd.join(raw)
+        };
+        // Walk up ancestors to find the deepest existing non-glob directory on disk.
+        for anc in joined.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let s = anc.to_string_lossy();
+            if s.contains('*') || s.contains('?') || s.contains('[') {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(anc) {
+                let dir_cand = if meta.is_dir() {
+                    Some(anc)
+                } else {
+                    anc.parent()
+                };
+                if let Some(d) = dir_cand
+                    && let Ok(canon_dir) = fs::canonicalize(d)
+                    && canon_dir != canon_cwd
+                    && canon_dir != approved_root
+                    && canon_dir.starts_with(approved_root)
+                {
+                    dirs.insert(canon_dir);
+                }
+                break;
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
 fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode {
     let payload = read_hook_payload();
     let repo_path = extract_hook_repo_path(&payload);
+    let target_paths = extract_hook_target_paths(&payload);
     let check_opts = CheckOpts {
         path: &repo_path,
         store_path: opts.store_path,
@@ -795,18 +1163,19 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
         slab_cfg: opts.slab_cfg,
     };
 
-    let mut failure_msg: Option<String> = match evaluate_check(&check_opts) {
-        Ok(outcome) if outcome.ok => None,
-        Ok(outcome) => {
-            let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
-            if !outcome.details.is_empty() {
-                msg.push('\n');
-                msg.push_str(&outcome.details.join("\n"));
+    let mut failure_msg: Option<String> =
+        match evaluate_check_with_targets(&check_opts, &target_paths) {
+            Ok(outcome) if outcome.ok => None,
+            Ok(outcome) => {
+                let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
+                if !outcome.details.is_empty() {
+                    msg.push('\n');
+                    msg.push_str(&outcome.details.join("\n"));
+                }
+                Some(msg)
             }
-            Some(msg)
-        }
-        Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
-    };
+            Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
+        };
 
     if audit && let Some(msg) = failure_msg.take() {
         append_gate_audit(opts.store_path, harness, &repo_path, &msg);
@@ -1041,7 +1410,8 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Approve {
-            path,
+            paths,
+            recursive,
             sign,
             gpg_key,
             ssh_key,
@@ -1052,19 +1422,125 @@ fn real_main() -> Result<ExitCode> {
             scope,
             verbose,
         } => {
-            let report = scan_repo(&path)?;
-            let prev = peek_previous_repo_approval(&store_path, &report.repo_root);
-            print_scan_report(&report, prev.as_ref(), verbose);
-            if report.high_count() > 0 && !force {
-                bail!(
-                    "refusing to approve: {} HIGH severity finding(s) detected (review and pass --force if intentional)",
-                    report.high_count()
-                );
+            let resolved = resolve_approve_targets(&paths, recursive)?;
+            if resolved.targets.is_empty() {
+                bail!("no repository directories found to approve");
+            }
+
+            let mut scanned: Vec<(PathBuf, ScanReport, Option<RepoApproval>)> =
+                Vec::with_capacity(resolved.targets.len());
+            for target in &resolved.targets {
+                let report = scan_repo(target)?;
+                let prev = peek_previous_repo_approval(&store_path, &report.repo_root);
+                scanned.push((target.clone(), report, prev));
             }
 
             let st = Style::stdout();
+            if scanned.len() == 1 {
+                let (_, report, prev) = &scanned[0];
+                print_scan_report(report, prev.as_ref(), verbose);
+            } else {
+                let mut printed_any = false;
+                let mut clean_zero_file: Vec<(&ScanReport, bool)> = Vec::new();
+                for (_, report, prev) in &scanned {
+                    let prev_had_files = prev.as_ref().is_some_and(|p| !p.files.is_empty());
+                    if verbose
+                        || !report.files.is_empty()
+                        || !report.findings.is_empty()
+                        || prev_had_files
+                    {
+                        if printed_any {
+                            println!();
+                        }
+                        print_scan_report(report, prev.as_ref(), verbose);
+                        printed_any = true;
+                    } else {
+                        clean_zero_file.push((report, prev.is_some()));
+                    }
+                }
+                if !clean_zero_file.is_empty() {
+                    if printed_any {
+                        println!();
+                    }
+                    println!(
+                        "{}",
+                        st.section(&format!(
+                            "Clean Nested Repositories ({} with 0 agent config files)",
+                            clean_zero_file.len()
+                        ))
+                    );
+                    let limit = if verbose {
+                        clean_zero_file.len()
+                    } else {
+                        20usize.min(clean_zero_file.len())
+                    };
+                    for (rep, was_approved) in &clean_zero_file[..limit] {
+                        let tag = if *was_approved {
+                            st.dim("(unchanged)")
+                        } else {
+                            st.green("(new)")
+                        };
+                        println!("  {} {} {}", st.green("✓"), rep.repo_root, tag);
+                    }
+                    if clean_zero_file.len() > limit {
+                        println!(
+                            "  {}",
+                            st.dim(&format!(
+                                "… and {} more (pass -v to list all)",
+                                clean_zero_file.len() - limit
+                            ))
+                        );
+                    }
+                }
+            }
+
+            let total_high: usize = scanned.iter().map(|(_, r, _)| r.high_count()).sum();
+            if total_high > 0 && !force {
+                if scanned.len() == 1 {
+                    bail!(
+                        "refusing to approve: {} HIGH severity finding(s) detected (review and pass --force if intentional)",
+                        total_high
+                    );
+                }
+                let offending: Vec<String> = scanned
+                    .iter()
+                    .filter(|(_, r, _)| r.high_count() > 0)
+                    .map(|(_, r, _)| format!("{} ({})", r.repo_root, r.high_count()))
+                    .collect();
+                bail!(
+                    "refusing to approve: {} HIGH severity finding(s) across {} repo(s): {} (review and pass --force if intentional)",
+                    total_high,
+                    offending.len(),
+                    offending.join(", ")
+                );
+            }
+
+            if push && scope.is_some() {
+                let pushable = if scanned.len() == 1 {
+                    1
+                } else {
+                    scanned
+                        .iter()
+                        .filter(|(_, r, _)| !r.files.is_empty())
+                        .count()
+                };
+                if pushable > 1 {
+                    bail!(
+                        "--scope cannot be combined with multiple repositories; omit --scope so each repository uses its own git remote or canonical path"
+                    );
+                }
+            }
+
             println!();
             println!("{}", st.section("Approval Summary"));
+
+            if resolved.skipped_files > 0 && !recursive {
+                println!(
+                    "  {} Shell glob   skipped {} non-directory entry/entries (tip: pass `-r` / `--recursive` or quote `'<dir>/**'` to discover deeper nested repos)",
+                    st.yellow("!"),
+                    resolved.skipped_files
+                );
+            }
 
             let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             store.version = 1;
@@ -1083,15 +1559,23 @@ fn real_main() -> Result<ExitCode> {
                     store_path.display()
                 );
             }
-            store.repos.insert(
-                report.repo_root.clone(),
-                RepoApproval {
-                    approved_at_unix: now_unix(),
-                    sign_mode: sign,
-                    files: report.files.clone(),
-                    permissions: report.permissions.clone(),
-                },
-            );
+
+            let approved_at = now_unix();
+            let mut total_files = 0usize;
+            let mut total_perm_files = 0usize;
+            for (_, report, _) in &scanned {
+                total_files += report.files.len();
+                total_perm_files += report.permissions.len();
+                store.repos.insert(
+                    report.repo_root.clone(),
+                    RepoApproval {
+                        approved_at_unix: approved_at,
+                        sign_mode: sign,
+                        files: report.files.clone(),
+                        permissions: report.permissions.clone(),
+                    },
+                );
+            }
 
             save_and_sign(
                 &store_path,
@@ -1100,46 +1584,88 @@ fn real_main() -> Result<ExitCode> {
                 gpg_key.as_deref(),
                 ssh_key.as_deref(),
             )?;
-            if !report.permissions.is_empty() {
+            if total_perm_files > 0 {
                 if sign == SignMode::Unsigned {
                     println!(
                         "  {} Taint grants {} file(s) declared runtime grants, but `--sign unsigned` cannot auto-grant to agent-taint (use gpg or ssh signing)",
                         st.yellow("!"),
-                        report.permissions.len()
+                        total_perm_files
                     );
                 } else {
                     println!(
                         "  {} Taint grants signed runtime grants from {} file(s) for agent-taint",
                         st.green("✓"),
-                        st.bold(&report.permissions.len().to_string())
+                        st.bold(&total_perm_files.to_string())
                     );
                 }
             }
-            println!(
-                "  {} Approved     {} file(s) signed ({}) → {}",
-                st.green("✓"),
-                st.bold(&report.files.len().to_string()),
-                st.bold(&sign.to_string()),
-                st.dim(&store_path.display().to_string())
-            );
+            if scanned.len() == 1 {
+                println!(
+                    "  {} Approved     {} file(s) signed ({}) → {}",
+                    st.green("✓"),
+                    st.bold(&total_files.to_string()),
+                    st.bold(&sign.to_string()),
+                    st.dim(&store_path.display().to_string())
+                );
+            } else {
+                println!(
+                    "  {} Approved     {} repo(s) · {} file(s) signed ({}) → {}",
+                    st.green("✓"),
+                    st.bold(&scanned.len().to_string()),
+                    st.bold(&total_files.to_string()),
+                    st.bold(&sign.to_string()),
+                    st.dim(&store_path.display().to_string())
+                );
+            }
 
             if push {
                 let cloud_cfg_path = default_cloud_config_path()?;
-                let pushed = push_gate_pins(
-                    &path,
-                    &report,
-                    server.as_deref(),
-                    token.as_deref(),
-                    scope.as_deref(),
-                    &cloud_cfg_path,
-                )?;
-                println!(
-                    "  {} Cloud pins   pushed {} pin(s) for `{}` → {}/api/v1/gate-pins",
-                    st.green("✓"),
-                    pushed.count,
-                    st.bold(&pushed.scope),
-                    pushed.server
-                );
+                if scanned.len() == 1 {
+                    let (target, report, _) = &scanned[0];
+                    let pushed = push_gate_pins(
+                        target,
+                        report,
+                        server.as_deref(),
+                        token.as_deref(),
+                        scope.as_deref(),
+                        &cloud_cfg_path,
+                    )?;
+                    println!(
+                        "  {} Cloud pins   pushed {} pin(s) for `{}` → {}/api/v1/gate-pins",
+                        st.green("✓"),
+                        pushed.count,
+                        st.bold(&pushed.scope),
+                        pushed.server
+                    );
+                } else {
+                    let push_targets: Vec<&(PathBuf, ScanReport, Option<RepoApproval>)> = scanned
+                        .iter()
+                        .filter(|(_, r, _)| !r.files.is_empty())
+                        .collect();
+                    if push_targets.is_empty() {
+                        bail!(
+                            "no agent config files found across {} approved repositories to push",
+                            scanned.len()
+                        );
+                    }
+                    for (target, report, _) in push_targets {
+                        let pushed = push_gate_pins(
+                            target,
+                            report,
+                            server.as_deref(),
+                            token.as_deref(),
+                            scope.as_deref(),
+                            &cloud_cfg_path,
+                        )?;
+                        println!(
+                            "  {} Cloud pins   pushed {} pin(s) for `{}` → {}/api/v1/gate-pins",
+                            st.green("✓"),
+                            pushed.count,
+                            st.bold(&pushed.scope),
+                            pushed.server
+                        );
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1471,8 +1997,7 @@ mod tests {
         for (rel, hash) in &current_scan.files {
             org_pins_map.insert(format!("github.com/acmeorg/infra::{rel}"), hash.clone());
         }
-        let msg =
-            canonical_gate_pins_message(5, "2026-12-09T00:00:00Z", &org_pins_map).unwrap();
+        let msg = canonical_gate_pins_message(5, "2026-12-09T00:00:00Z", &org_pins_map).unwrap();
         let sig = org_key.sign(msg.as_bytes());
         let valid_env = OrgPinsEnvelope {
             version: 5,
@@ -1525,7 +2050,11 @@ mod tests {
             slab_cfg: &slab_cfg,
         };
         let out1 = evaluate_check(&missing_local_opts).unwrap();
-        assert!(out1.ok, "expected PASS with missing local store: {}", out1.summary);
+        assert!(
+            out1.ok,
+            "expected PASS with missing local store: {}",
+            out1.summary
+        );
         assert!(out1.summary.contains("Org-signed approval"));
 
         // 2. Local approved.json exists with DRIFTED/stale hash -> passes via verified org-pins.json!
@@ -1559,7 +2088,11 @@ mod tests {
             ..missing_local_opts
         };
         let out2 = evaluate_check(&drifted_opts).unwrap();
-        assert!(out2.ok, "expected PASS with drifted local store: {}", out2.summary);
+        assert!(
+            out2.ok,
+            "expected PASS with drifted local store: {}",
+            out2.summary
+        );
         assert!(out2.summary.contains("Org-signed approval"));
 
         // 3. Added unpinned file in repo -> blocks!
@@ -1606,5 +2139,215 @@ mod tests {
         fs::write(&org_pins_path, serde_json::to_vec(&rogue_env).unwrap()).unwrap();
         let rogue_out = evaluate_check(&missing_local_opts).unwrap();
         assert!(!rogue_out.ok, "expected FAIL on mismatched org pubkey");
+    }
+
+    #[test]
+    fn recursive_and_glob_target_resolution_aligns_with_ancestor_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        fs::write(ws.join("CLAUDE.md"), "# Root workspace\n").unwrap();
+        fs::write(ws.join("notes.txt"), "plain file\n").unwrap();
+        fs::create_dir_all(ws.join("clean_dir/deep")).unwrap();
+        fs::create_dir_all(ws.join("bee/.git")).unwrap();
+        fs::create_dir_all(ws.join("bee/pkg/file")).unwrap();
+        fs::create_dir_all(ws.join("nested/subcfg")).unwrap();
+        fs::write(ws.join("nested/subcfg/CLAUDE.md"), "# Sub config\n").unwrap();
+        fs::create_dir_all(ws.join("nested/subcfg/inner")).unwrap();
+
+        // 1. Quoted `<ws>/**` and `-r <ws>` discover the exact same boundary targets.
+        let glob_arg = PathBuf::from(format!("{}/**", ws.display()));
+        let via_globstar = resolve_approve_targets(&[glob_arg], false).unwrap();
+        let via_flag = resolve_approve_targets(&[ws.to_path_buf()], true).unwrap();
+        assert_eq!(via_globstar.targets, via_flag.targets);
+        assert_eq!(via_globstar.targets.len(), 3);
+
+        // Once stored in ApprovalStore, EVERY directory at any depth under `ws` resolves to Approved.
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        for dir in &via_globstar.targets {
+            let rep = scan_repo(dir).unwrap();
+            store.repos.insert(
+                rep.repo_root,
+                RepoApproval {
+                    approved_at_unix: 1,
+                    sign_mode: SignMode::Unsigned,
+                    files: rep.files,
+                    permissions: Default::default(),
+                },
+            );
+        }
+        for check_dir in [
+            ws.to_path_buf(),
+            ws.join("clean_dir/deep"),
+            ws.join("bee"),
+            ws.join("bee/pkg/file"),
+            ws.join("nested/subcfg"),
+            ws.join("nested/subcfg/inner"),
+        ] {
+            let canon = fs::canonicalize(&check_dir).unwrap();
+            assert!(
+                matches!(
+                    resolve_approved_root(&canon, &store).unwrap(),
+                    ApprovedRoot::Approved { .. }
+                ),
+                "expected {} to be covered after recursive approval",
+                check_dir.display()
+            );
+        }
+
+        // 2. Simulated unquoted bash glob expansion (`ws/*` / `ws/**` with globstar off):
+        // skips regular files while preserving the parent workspace root because it has `CLAUDE.md`.
+        let bash_expanded = vec![
+            ws.join("CLAUDE.md"),
+            ws.join("notes.txt"),
+            ws.join("bee"),
+            ws.join("clean_dir"),
+        ];
+        let via_shell = resolve_approve_targets(&bash_expanded, false).unwrap();
+        assert_eq!(via_shell.skipped_files, 2);
+        let canon_ws = fs::canonicalize(ws).unwrap();
+        assert!(
+            via_shell.targets.contains(&canon_ws),
+            "workspace root with CLAUDE.md should be included when shell glob passes ws/CLAUDE.md"
+        );
+        assert!(
+            via_shell
+                .targets
+                .contains(&fs::canonicalize(ws.join("bee")).unwrap())
+        );
+    }
+
+    #[test]
+    fn hook_target_paths_block_new_unapproved_subdirs_and_tampered_nested_repos_from_root_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let store_path = store_dir.path().join("approved.json");
+
+        // Setup workspace with `.claude/CLAUDE.md`, a skill, and an approved nested `.git` repo `bee`.
+        fs::create_dir_all(ws.join(".claude/skills/ops")).unwrap();
+        fs::write(ws.join("CLAUDE.md"), "# Workspace root\n").unwrap();
+        fs::write(ws.join(".claude/CLAUDE.md"), "# Inner claude doc\n").unwrap();
+        fs::write(ws.join(".claude/skills/ops/SKILL.md"), "# Ops skill\n").unwrap();
+        fs::create_dir_all(ws.join("bee/.git")).unwrap();
+        fs::create_dir_all(ws.join("bee/pkg")).unwrap();
+        fs::write(ws.join("bee/pkg/joiner.go"), "package pkg\n").unwrap();
+
+        let targets = discover_recursive_targets(ws).unwrap();
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        for dir in &targets {
+            let rep = scan_repo(dir).unwrap();
+            store.repos.insert(
+                rep.repo_root,
+                RepoApproval {
+                    approved_at_unix: 1,
+                    sign_mode: SignMode::Unsigned,
+                    files: rep.files,
+                    permissions: Default::default(),
+                },
+            );
+        }
+        save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
+
+        let slab_cfg = SlabConfig {
+            slab_bin: PathBuf::from("slab"),
+            peer: Vec::new(),
+        };
+        let opts = CheckOpts {
+            path: ws,
+            store_path: &store_path,
+            org_pins_path: None,
+            cloud_config_path: None,
+            org_pubkey: None,
+            verify: SignMode::Unsigned,
+            gpg_signer: None,
+            allowed_signers: None,
+            principal: None,
+            policy_feed: None,
+            min_seq: None,
+            record: false,
+            wallet: None,
+            quiet: true,
+            verbose: false,
+            slab_cfg: &slab_cfg,
+        };
+
+        // 1. Reading workspace's own `.claude/skills/ops/SKILL.md` (with `.claude/CLAUDE.md` present)
+        //    and approved `bee/pkg/joiner.go` and an outside `/tmp` path all PASS.
+        let outside_file = outside_dir.path().join("scratch.txt");
+        fs::write(&outside_file, "ok\n").unwrap();
+        fs::create_dir_all(ws.join("new_clean_dir")).unwrap();
+        fs::write(ws.join("new_clean_dir/main.go"), "package main\n").unwrap();
+
+        let clean_payload = json!({
+            "cwd": ws,
+            "tool_input": {
+                "paths": [
+                    ws.join(".claude/skills/ops/SKILL.md"),
+                    ws.join("bee/pkg/joiner.go"),
+                    ws.join("new_clean_dir/main.go"),
+                    outside_file,
+                ]
+            }
+        });
+        let extracted = extract_hook_target_paths(&clean_payload);
+        assert_eq!(extracted.len(), 4);
+        let ok_out = evaluate_check_with_targets(&opts, &extracted).unwrap();
+        assert!(
+            ok_out.ok,
+            "expected PASS on clean targets: {}",
+            ok_out.summary
+        );
+
+        // 2. Post-approval: new subdir appears with `CLAUDE.md`, while `cwd` stays at `ws`!
+        fs::create_dir_all(ws.join("new_evil_dir")).unwrap();
+        fs::write(ws.join("new_evil_dir/CLAUDE.md"), "# Rogue instructions\n").unwrap();
+        fs::write(ws.join("new_evil_dir/foo.py"), "print(1)\n").unwrap();
+
+        let evil_read = extract_hook_target_paths(&json!({
+            "toolInput": serde_json::to_string(&json!({ "Path": "new_evil_dir/foo.py" })).unwrap()
+        }));
+        let blocked_subdir = evaluate_check_with_targets(&opts, &evil_read).unwrap();
+        assert!(
+            !blocked_subdir.ok,
+            "must block reading into unapproved config subdir"
+        );
+        assert!(
+            blocked_subdir
+                .summary
+                .contains("contains unapproved agent config(s)")
+        );
+
+        // Glob search (`new_evil_dir/**/*.py`) is also blocked.
+        let evil_glob = vec![PathBuf::from("new_evil_dir/**/*.py")];
+        assert!(!evaluate_check_with_targets(&opts, &evil_glob).unwrap().ok);
+
+        // 3. Post-approval: newly cloned `.git` repo appears under `ws`!
+        fs::create_dir_all(ws.join("new_cloned_repo/.git")).unwrap();
+        fs::write(ws.join("new_cloned_repo/README.md"), "hi\n").unwrap();
+        let cloned_read = vec![ws.join("new_cloned_repo/README.md")];
+        let blocked_git = evaluate_check_with_targets(&opts, &cloned_read).unwrap();
+        assert!(
+            !blocked_git.ok,
+            "must block reading into newly cloned unapproved git repo"
+        );
+        assert!(blocked_git.summary.contains("nested git repository"));
+
+        // 4. Post-approval: previously approved nested repo `bee` gets a rogue `CLAUDE.md`!
+        fs::write(ws.join("bee/CLAUDE.md"), "# Added mid-session\n").unwrap();
+        let bee_read = vec![ws.join("bee/pkg/joiner.go")];
+        let blocked_tamper = evaluate_check_with_targets(&opts, &bee_read).unwrap();
+        assert!(
+            !blocked_tamper.ok,
+            "must block reading into tampered nested repo"
+        );
+        assert!(blocked_tamper.summary.contains("change(s) detected in"));
     }
 }

@@ -349,7 +349,10 @@ pub fn render_scan_report(
     out.push(String::new());
     out.push(st.section(&format!("Config Inventory ({breakdown_str})")));
     if report.files.is_empty() {
-        out.push(format!("  {}", st.dim("No agent configuration files found.")));
+        out.push(format!(
+            "  {}",
+            st.dim("No agent configuration files found.")
+        ));
     } else {
         let compact_large_groups = !verbose && report.files.len() > 14;
         let mut compacted_count = 0usize;
@@ -451,13 +454,25 @@ pub fn render_scan_report(
         // Order files so files with HIGH findings appear first.
         let mut file_groups: Vec<(&str, Vec<&Finding>)> = by_file.into_iter().collect();
         file_groups.sort_by(|(fa, ga), (fb, gb)| {
-            let max_a = ga.iter().map(|f| f.severity).max().unwrap_or(Severity::Info);
-            let max_b = gb.iter().map(|f| f.severity).max().unwrap_or(Severity::Info);
+            let max_a = ga
+                .iter()
+                .map(|f| f.severity)
+                .max()
+                .unwrap_or(Severity::Info);
+            let max_b = gb
+                .iter()
+                .map(|f| f.severity)
+                .max()
+                .unwrap_or(Severity::Info);
             max_b.cmp(&max_a).then_with(|| fa.cmp(fb))
         });
 
         for (file, mut findings) in file_groups {
-            findings.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.rule.cmp(&b.rule)));
+            findings.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then_with(|| a.rule.cmp(&b.rule))
+            });
             out.push(format!("  {}", st.bold(file)));
             for f in findings {
                 out.push(format!(
@@ -656,11 +671,7 @@ fn render_grant_items(
     ));
 }
 
-pub fn print_scan_report(
-    report: &ScanReport,
-    prev_approval: Option<&RepoApproval>,
-    verbose: bool,
-) {
+pub fn print_scan_report(report: &ScanReport, prev_approval: Option<&RepoApproval>, verbose: bool) {
     let st = Style::stdout();
     for line in render_scan_report(report, prev_approval, verbose, st) {
         println!("{line}");
@@ -679,7 +690,10 @@ mod tests {
         files.insert("CLAUDE.md".into(), "11".repeat(32));
         files.insert(".claude/settings.json".into(), "22".repeat(32));
         for i in 0..8 {
-            files.insert(format!(".claude/agents/agent-{i}.md"), format!("{i:02}").repeat(32));
+            files.insert(
+                format!(".claude/agents/agent-{i}.md"),
+                format!("{i:02}").repeat(32),
+            );
         }
         for i in 0..8 {
             files.insert(
@@ -767,6 +781,9 @@ mod tests {
         let pos_high = joined.find("deploy").unwrap();
         let pos_med = joined.find("reviewer").unwrap();
         let pos_info = joined.find("logs").unwrap();
-        assert!(pos_high < pos_med && pos_med < pos_info, "profiles must be sorted by risk:\n{joined}");
+        assert!(
+            pos_high < pos_med && pos_med < pos_info,
+            "profiles must be sorted by risk:\n{joined}"
+        );
     }
 }

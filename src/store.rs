@@ -452,7 +452,12 @@ pub fn load_verified(
             let signers = allowed_signers.context(
                 "--allowed-signers <file> is required for --verify ssh (format: '<principal> <ssh-pubkey>')",
             )?;
-            verify_ssh_signature(&sig, store_path, signers, principal.unwrap_or(SSH_NAMESPACE))?;
+            verify_ssh_signature(
+                &sig,
+                store_path,
+                signers,
+                principal.unwrap_or(SSH_NAMESPACE),
+            )?;
         }
         SignMode::Unsigned => {
             if !quiet {
@@ -516,8 +521,9 @@ pub fn save_and_sign(
                 let _ = fs::remove_file(&sig_tmp);
                 bail!("gpg signing failed with status {status}");
             }
-            fs::rename(&tmp, store_path)
-                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+            fs::rename(&tmp, store_path).with_context(|| {
+                format!("renaming {} -> {}", tmp.display(), store_path.display())
+            })?;
             fs::rename(&sig_tmp, &sig)
                 .with_context(|| format!("renaming {} -> {}", sig_tmp.display(), sig.display()))?;
             // Export public key(s) next to the store so `gpgv` can verify agent-free
@@ -555,15 +561,17 @@ pub fn save_and_sign(
                 let err = String::from_utf8_lossy(&out.stderr);
                 bail!("ssh-keygen signing failed:\n{err}");
             }
-            fs::rename(&tmp, store_path)
-                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+            fs::rename(&tmp, store_path).with_context(|| {
+                format!("renaming {} -> {}", tmp.display(), store_path.display())
+            })?;
             fs::rename(&sig_tmp, &sig)
                 .with_context(|| format!("renaming {} -> {}", sig_tmp.display(), sig.display()))?;
             let _ = export_ssh_signers(store_path, key);
         }
         SignMode::Unsigned => {
-            fs::rename(&tmp, store_path)
-                .with_context(|| format!("renaming {} -> {}", tmp.display(), store_path.display()))?;
+            fs::rename(&tmp, store_path).with_context(|| {
+                format!("renaming {} -> {}", tmp.display(), store_path.display())
+            })?;
         }
     }
 
@@ -650,12 +658,36 @@ pub fn resolve_approved_root<'a>(
                 ancestor: ancestor.to_path_buf(),
             });
         }
+        if !crate::scanner::has_agent_config_candidates(dir) {
+            continue;
+        }
         let sub_report = scan_repo(dir)?;
-        if !sub_report.files.is_empty() || !sub_report.findings.is_empty() {
-            let files: Vec<String> = if !sub_report.files.is_empty() {
-                sub_report.files.keys().cloned().collect()
+        let rel_prefix = dir
+            .strip_prefix(ancestor)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+        let is_covered_by_ancestor = |sub_rel: &str| -> bool {
+            rel_prefix
+                .as_ref()
+                .is_some_and(|pref| approval.files.contains_key(&format!("{pref}/{sub_rel}")))
+        };
+        let uncovered_files: Vec<String> = sub_report
+            .files
+            .keys()
+            .filter(|f| !is_covered_by_ancestor(f))
+            .cloned()
+            .collect();
+        let uncovered_findings: Vec<String> = sub_report
+            .findings
+            .iter()
+            .filter(|f| !is_covered_by_ancestor(&f.file))
+            .map(|f| f.file.clone())
+            .collect();
+        if !uncovered_files.is_empty() || !uncovered_findings.is_empty() {
+            let files = if !uncovered_files.is_empty() {
+                uncovered_files
             } else {
-                sub_report.findings.iter().map(|f| f.file.clone()).collect()
+                uncovered_findings
             };
             return Ok(ApprovedRoot::SubdirHasConfigs {
                 subdir: dir.to_path_buf(),
@@ -715,7 +747,8 @@ mod tests {
         );
         save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
 
-        let loaded = load_verified(&store_path, SignMode::Unsigned, None, None, None, false).unwrap();
+        let loaded =
+            load_verified(&store_path, SignMode::Unsigned, None, None, None, false).unwrap();
         let approved = loaded.repos.get(&scan1.repo_root).unwrap();
         assert!(diff_against_approval(&scan1, approved).is_clean());
 
@@ -980,8 +1013,13 @@ mod tests {
 
         // 1. First-time sign failure must not leave an unsigned approved.json behind
         let missing_key = dir.path().join("no_such_key");
-        assert!(save_and_sign(&store_path, &fresh, SignMode::Ssh, None, Some(&missing_key)).is_err());
-        assert!(!store_path.exists(), "failed first-time sign must not create approved.json");
+        assert!(
+            save_and_sign(&store_path, &fresh, SignMode::Ssh, None, Some(&missing_key)).is_err()
+        );
+        assert!(
+            !store_path.exists(),
+            "failed first-time sign must not create approved.json"
+        );
         assert!(!PathBuf::from(format!("{}.tmp", store_path.display())).exists());
 
         // 2. Subsequent sign failure must leave existing signed store untouched and still valid
@@ -998,7 +1036,16 @@ mod tests {
 
         let mut updated = fresh.clone();
         updated.allowed_guard_hashes.push("cd".repeat(32));
-        assert!(save_and_sign(&store_path, &updated, SignMode::Ssh, None, Some(&missing_key)).is_err());
+        assert!(
+            save_and_sign(
+                &store_path,
+                &updated,
+                SignMode::Ssh,
+                None,
+                Some(&missing_key)
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&store_path).unwrap(), orig_bytes);
         assert!(load_for_update(&store_path, SignMode::Ssh, Some(&key)).is_ok());
     }
@@ -1057,7 +1104,8 @@ mod tests {
             true,
         )
         .unwrap();
-        let saved_perms = &loaded.repos[&report.repo_root].permissions[".claude/skills/ops/SKILL.md"];
+        let saved_perms =
+            &loaded.repos[&report.repo_root].permissions[".claude/skills/ops/SKILL.md"];
         assert_eq!(saved_perms.tools, vec!["kubectl get"]);
         assert_eq!(saved_perms.destinations, vec!["alerts.example.com"]);
         assert_eq!(saved_perms.mcps, vec!["grafana"]);

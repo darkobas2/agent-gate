@@ -32,6 +32,10 @@ agent-gate scan /path/to/repo --ci
 # 2. Approve the current config hashes (default: GPG detached signature)
 agent-gate approve /path/to/repo --sign gpg
 
+# Recursively approve a multi-repo workspace (parent + nested .git repos & config subdirs in one signature)
+agent-gate approve -r /path/to/workspace --sign gpg
+agent-gate approve '/path/to/workspace/**' --sign gpg
+
 # Approve locally AND push BLAKE3 pins to `taintd cloud` (/api/v1/gate-pins, requires TAINTD_ADMIN_TOKEN)
 agent-gate approve /path/to/repo --sign gpg --push
 

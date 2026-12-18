@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -128,9 +128,136 @@ impl ScanReport {
     }
 }
 
+/// Directories skipped when recursively discovering nested repositories / config roots.
+/// Agent-config container dirs (`.claude`, `.cursor`, etc.) belong to their enclosing repo
+/// and are already hashed by `scan_repo` on that parent.
+const SKIP_WALK_DIRS: &[&str] = &[
+    ".git",
+    ".claude",
+    ".gemini",
+    ".cursor",
+    ".vscode",
+    ".github",
+    ".opencode",
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".nuxt",
+];
+
+/// Quick metadata check for whether `dir` has any top-level agent config file or config directory.
+pub fn has_agent_config_candidates(dir: &Path) -> bool {
+    ROOT_FILES
+        .iter()
+        .any(|rel| dir.join(rel).symlink_metadata().is_ok())
+        || CONFIG_DIRS
+            .iter()
+            .any(|rel| dir.join(rel).symlink_metadata().is_ok())
+}
+
+pub fn should_skip_walk_dir(parent: &Path, name: &str) -> bool {
+    if SKIP_WALK_DIRS.contains(&name) {
+        return true;
+    }
+    // Skip Rust build output directories without skipping unrelated projects named `target`.
+    name == "target" && parent.join("Cargo.toml").is_file()
+}
+
+/// Discover `root` plus any descendant directories that require their own approval entry
+/// (nested `.git` repositories/worktrees/submodules or subdirectories with their own agent configs),
+/// matching `store::resolve_approved_root`'s inheritance boundaries.
+pub fn discover_recursive_targets(root: &Path) -> Result<Vec<PathBuf>> {
+    let canon_root = fs::canonicalize(root)
+        .with_context(|| format!("cannot resolve repo path {}", root.display()))?;
+    if !canon_root.is_dir() {
+        bail!("repo path {} is not a directory", canon_root.display());
+    }
+
+    let mut out = BTreeSet::new();
+    out.insert(canon_root.clone());
+    walk_recursive_targets(&canon_root, &canon_root, &mut out)?;
+    Ok(out.into_iter().collect())
+}
+
+fn walk_recursive_targets(
+    canon_root: &Path,
+    dir: &Path,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e)
+            if dir != canon_root
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                ) =>
+        {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!(
+                    "warning: skipping unreadable directory {}: {e}",
+                    dir.display()
+                );
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading directory {}", dir.display()));
+        }
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Do not traverse directory symlinks (prevents symlink loops and escaping `canon_root`).
+        if !ft.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if should_skip_walk_dir(dir, &name) {
+            continue;
+        }
+
+        let sub = entry.path();
+        let has_git = sub.join(".git").symlink_metadata().is_ok();
+        let has_cfg = !has_git && has_agent_config_candidates(&sub) && {
+            let r = scan_repo(&sub)?;
+            !r.files.is_empty() || !r.findings.is_empty()
+        };
+        if (has_git || has_cfg)
+            && let Ok(canon_sub) = fs::canonicalize(&sub)
+        {
+            out.insert(canon_sub);
+        }
+
+        walk_recursive_targets(canon_root, &sub, out)?;
+    }
+
+    Ok(())
+}
+
 pub fn scan_repo(repo: &Path) -> Result<ScanReport> {
     let canon_root = fs::canonicalize(repo)
         .with_context(|| format!("cannot resolve repo path {}", repo.display()))?;
+    if !canon_root.is_dir() {
+        bail!("repo path {} is not a directory", canon_root.display());
+    }
 
     let mut files = BTreeMap::new();
     let mut findings = Vec::new();
@@ -549,7 +676,11 @@ fn inspect_settings_json(rel: &str, text: &str, findings: &mut Vec<Finding>) -> 
             format!("settings pre-allow {} tool permission rule(s)", allow.len()),
         );
     }
-    if obj.get("enableAllProjectMcpServers").and_then(Value::as_bool) == Some(true) {
+    if obj
+        .get("enableAllProjectMcpServers")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         push(
             Severity::Medium,
             "settings-mcp-auto-enable",
@@ -1053,11 +1184,84 @@ mod tests {
                 .iter()
                 .any(|f| f.file == file && f.rule == rule && f.severity == sev)
         };
-        assert!(has(".claude/settings.json", "settings-command", Severity::High));
-        assert!(has(".claude/settings.json", "settings-env-redirect", Severity::High));
-        assert!(has(".claude/settings.json", "settings-permissions", Severity::Medium));
-        assert!(has(".claude/settings.local.json", "settings-env", Severity::Medium));
-        assert!(has(".vscode/settings.json", "settings-auto-approve", Severity::High));
+        assert!(has(
+            ".claude/settings.json",
+            "settings-command",
+            Severity::High
+        ));
+        assert!(has(
+            ".claude/settings.json",
+            "settings-env-redirect",
+            Severity::High
+        ));
+        assert!(has(
+            ".claude/settings.json",
+            "settings-permissions",
+            Severity::Medium
+        ));
+        assert!(has(
+            ".claude/settings.local.json",
+            "settings-env",
+            Severity::Medium
+        ));
+        assert!(has(
+            ".vscode/settings.json",
+            "settings-auto-approve",
+            Severity::High
+        ));
         assert!(!report.has_hooks);
+    }
+
+    #[test]
+    fn discover_recursive_targets_finds_nested_git_and_config_boundaries_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // Workspace root with its own `.claude/CLAUDE.md` and `.cursor/hooks.json`
+        // (must NOT falsely treat `.claude` or `.cursor` themselves as nested sub-repos).
+        fs::create_dir_all(ws.join(".claude/skills/ops")).unwrap();
+        fs::create_dir_all(ws.join(".cursor")).unwrap();
+        fs::write(ws.join("CLAUDE.md"), "# Workspace rules\n").unwrap();
+        fs::write(ws.join(".claude/CLAUDE.md"), "# Inner claude rules\n").unwrap();
+        fs::write(ws.join(".claude/skills/ops/SKILL.md"), "# Ops\n").unwrap();
+        fs::write(ws.join(".cursor/hooks.json"), "{}").unwrap();
+
+        // Clean subdirectory (inherits workspace approval; should not get its own entry)
+        fs::create_dir_all(ws.join("grafana/dashboards")).unwrap();
+        fs::write(ws.join("grafana/dashboards/bee.json"), "{}").unwrap();
+
+        // Nested git repo (directory `.git`) + clean subdir inside it
+        fs::create_dir_all(ws.join("bee/.git")).unwrap();
+        fs::create_dir_all(ws.join("bee/pkg/joiner")).unwrap();
+        fs::write(ws.join("bee/pkg/joiner/joiner.go"), "package joiner\n").unwrap();
+
+        // Nested git worktree/submodule (`.git` file) two levels deep
+        fs::create_dir_all(ws.join("repos/beekeeper")).unwrap();
+        fs::write(
+            ws.join("repos/beekeeper/.git"),
+            "gitdir: /tmp/fake-worktree-gitdir\n",
+        )
+        .unwrap();
+
+        // Subdirectory without `.git` that has its own `AGENTS.md`
+        fs::create_dir_all(ws.join("ansible/prod")).unwrap();
+        fs::write(ws.join("ansible/prod/AGENTS.md"), "# Prod rules\n").unwrap();
+
+        // Third-party `node_modules` and Cargo `target` must be skipped even if they contain `CLAUDE.md`
+        fs::create_dir_all(ws.join("node_modules/some-pkg")).unwrap();
+        fs::write(ws.join("node_modules/some-pkg/CLAUDE.md"), "# Ignored\n").unwrap();
+        fs::write(ws.join("bee/Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(ws.join("bee/target/debug/dep")).unwrap();
+        fs::write(ws.join("bee/target/debug/dep/CLAUDE.md"), "# Ignored\n").unwrap();
+
+        let targets = discover_recursive_targets(ws).unwrap();
+        let canon_ws = fs::canonicalize(ws).unwrap();
+        let expected = vec![
+            canon_ws.clone(),
+            fs::canonicalize(ws.join("ansible/prod")).unwrap(),
+            fs::canonicalize(ws.join("bee")).unwrap(),
+            fs::canonicalize(ws.join("repos/beekeeper")).unwrap(),
+        ];
+        assert_eq!(targets, expected);
     }
 }

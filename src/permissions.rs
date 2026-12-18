@@ -529,7 +529,9 @@ pub fn validate_destination_entry(raw: &str) -> std::result::Result<String, Stri
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
     {
-        return Err(format!("destination `{raw}` has invalid hostname `{host_only}`"));
+        return Err(format!(
+            "destination `{raw}` has invalid hostname `{host_only}`"
+        ));
     }
     if matches!(
         host_l.as_str(),
@@ -616,7 +618,9 @@ pub fn validate_mcp_entry(raw: &str) -> std::result::Result<String, String> {
 pub fn validate_tool_command_entry(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
-        return Err(format!("tool command `{raw}` is empty or exceeds 128 chars"));
+        return Err(format!(
+            "tool command `{raw}` is empty or exceeds 128 chars"
+        ));
     }
     if trimmed.starts_with('-')
         || trimmed.chars().any(|c| {
@@ -689,7 +693,9 @@ pub fn validate_tool_command_entry(raw: &str) -> std::result::Result<String, Str
 pub fn validate_gh_api_entry(raw: &str) -> std::result::Result<String, String> {
     let s = raw.trim().trim_matches('/');
     if s.is_empty() || s.len() > 256 {
-        return Err(format!("gh_api prefix `{raw}` is empty or exceeds 256 chars"));
+        return Err(format!(
+            "gh_api prefix `{raw}` is empty or exceeds 256 chars"
+        ));
     }
     if s.starts_with('-')
         || s.chars().any(|c| {
@@ -703,7 +709,11 @@ pub fn validate_gh_api_entry(raw: &str) -> std::result::Result<String, String> {
         ));
     }
     let segs: Vec<&str> = s.split('/').collect();
-    if segs.len() < 2 || segs.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..") {
+    if segs.len() < 2
+        || segs
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
         return Err(format!(
             "gh_api prefix `{raw}` must include at least two clean path segments (e.g. `repos/owner/repo`)"
         ));
@@ -822,10 +832,7 @@ permissions:
             ]
         );
         assert_eq!(out.permissions.mcps, vec!["grafana", "plur"]);
-        assert_eq!(
-            out.permissions.gh_api,
-            vec!["repos/ethersphere/bee/pulls"]
-        );
+        assert_eq!(out.permissions.gh_api, vec!["repos/ethersphere/bee/pulls"]);
 
         let claude_md = r#"# Project Instructions
 
@@ -869,6 +876,11 @@ permissions:
 "#;
         let out = parse_declared_permissions(bad_md);
         assert!(out.permissions.is_empty());
-        assert_eq!(out.errors.len(), 10, "expected 10 errors, got: {:?}", out.errors);
+        assert_eq!(
+            out.errors.len(),
+            10,
+            "expected 10 errors, got: {:?}",
+            out.errors
+        );
     }
 }
