@@ -37,9 +37,33 @@ pub struct CloudConfig {
     #[serde(default)]
     pub server_pubkey_b64: String,
     #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub api_token: Option<String>,
     #[serde(default)]
     pub admin_token: Option<String>,
+}
+
+/// Subset of `~/.config/agent-taint/fleet-policy.json` governing local `agent-gate` autonomy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FleetGatePolicy {
+    #[serde(default)]
+    pub lock_local_policy: bool,
+    #[serde(default)]
+    pub managed_paths: Vec<String>,
+    #[serde(default)]
+    pub managed_remotes: Vec<String>,
+}
+
+/// Cloud-enrollment governance state for a target repository on this endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudGateGovernance {
+    /// True when this endpoint is enrolled in `agent-taint-cloud` and the target repository falls
+    /// within the fleet policy's managed scope (all paths when `managed_paths`/`managed_remotes` are empty).
+    pub managed_by_cloud: bool,
+    /// True when local `agent-gate approve` / `approved.json` is disabled (`lock_local_policy: true`
+    /// in `fleet-policy.json` or endpoint `kind == "agent"`), requiring `gate-pins:v1` org pins.
+    pub lock_local_approvals: bool,
 }
 
 /// Single file pin entry sent in `POST /api/v1/gate-pins`.
@@ -175,18 +199,133 @@ pub fn load_cloud_config(path: &Path) -> Result<Option<CloudConfig>> {
     Ok(Some(cfg))
 }
 
-/// Canonical `gate-pins:v1` signed message:
-/// `gate-pins:v1:[<version>,<updated_at_json>,<payload_json>]`
+fn expand_home_pattern(pattern: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = pattern.trim();
+    if trimmed == "~"
+        && let Some(h) = home
+    {
+        return h.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(h) = home
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn path_matches_managed_pattern(pattern: &str, canon_repo: &Path, home: Option<&Path>) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_suffix("/**")
+        .or_else(|| trimmed.strip_suffix("/*"))
+        .unwrap_or(trimmed);
+    let base = expand_home_pattern(stripped, home);
+    let canon_base = fs::canonicalize(&base).unwrap_or(base);
+    canon_repo.starts_with(&canon_base)
+}
+
+fn remote_matches_managed_pattern(pattern: &str, slug: &str) -> bool {
+    let pat = pattern
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let s = slug.trim().trim_end_matches('/').to_ascii_lowercase();
+    if pat.is_empty() || s.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = pat.strip_suffix("/*") {
+        s == prefix || s.starts_with(&format!("{prefix}/"))
+    } else if let Some(prefix) = pat.strip_suffix('*') {
+        s.starts_with(prefix)
+    } else {
+        let norm_pat = normalize_git_remote_url(&pat).unwrap_or(pat);
+        s == norm_pat
+    }
+}
+
+/// Evaluate whether `repo_root` is governed by `agent-taint-cloud` enrollment (`cloud.json` +
+/// optional sibling `fleet-policy.json`).
+pub fn evaluate_cloud_enrollment_for_repo(
+    repo_root: &Path,
+    cloud_config_path: &Path,
+) -> Result<CloudGateGovernance> {
+    let Some(cfg) = load_cloud_config(cloud_config_path)? else {
+        return Ok(CloudGateGovernance::default());
+    };
+    if cfg.server.trim().is_empty() && cfg.server_pubkey_b64.trim().is_empty() {
+        return Ok(CloudGateGovernance::default());
+    }
+
+    let is_agent = cfg.kind.trim().eq_ignore_ascii_case("agent");
+    let fleet_path = cloud_config_path
+        .parent()
+        .map(|p| p.join("fleet-policy.json"));
+    let fleet: FleetGatePolicy = match fleet_path {
+        Some(ref fp) if fp.exists() => {
+            let raw = fs::read_to_string(fp)
+                .with_context(|| format!("reading fleet policy {}", fp.display()))?;
+            serde_json::from_str(&raw)
+                .with_context(|| format!("parsing fleet policy {}", fp.display()))?
+        }
+        _ => FleetGatePolicy::default(),
+    };
+
+    if is_agent {
+        return Ok(CloudGateGovernance {
+            managed_by_cloud: true,
+            lock_local_approvals: true,
+        });
+    }
+
+    let scoped = !fleet.managed_paths.is_empty() || !fleet.managed_remotes.is_empty();
+    let in_scope = if !scoped {
+        true
+    } else {
+        let canon_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let home = trusted_os_home_dir().ok();
+        let path_hit = fleet
+            .managed_paths
+            .iter()
+            .any(|pat| path_matches_managed_pattern(pat, &canon_repo, home.as_deref()));
+        let (_, slugs) = extract_git_remote_slugs(&canon_repo);
+        let remote_hit = !path_hit
+            && !fleet.managed_remotes.is_empty()
+            && slugs.iter().any(|slug| {
+                fleet
+                    .managed_remotes
+                    .iter()
+                    .any(|pat| remote_matches_managed_pattern(pat, slug))
+            });
+        path_hit || remote_hit
+    };
+
+    if !in_scope {
+        return Ok(CloudGateGovernance::default());
+    }
+
+    Ok(CloudGateGovernance {
+        managed_by_cloud: true,
+        lock_local_approvals: fleet.lock_local_policy,
+    })
+}
+
+/// Canonical `gate-pins:v1` signed message (matches `agent-taint-cloud::signing::gate_pins_message`
+/// and `agent-taint::sync`):
+/// `gate-pins:v1:[<version>,"<updated_at>","<canonical pins json>"]`
 /// where `pins` is a `BTreeMap<String, String>` so keys are deterministically sorted.
 pub fn canonical_gate_pins_message(
     version: i64,
     updated_at: &str,
     pins: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let updated_at_json = serde_json::to_string(updated_at)?;
     let payload_json = serde_json::to_string(pins)?;
     Ok(format!(
-        "gate-pins:v1:[{version},{updated_at_json},{payload_json}]"
+        "gate-pins:v1:{}",
+        serde_json::json!([version, updated_at, payload_json])
     ))
 }
 
@@ -614,10 +753,7 @@ pub fn verify_repo_against_org_pins(
                 };
             }
             if first_drift.is_none() {
-                first_drift = Some((
-                    scope_key.clone(),
-                    diff_against_org_files(report, org_files),
-                ));
+                first_drift = Some((scope_key.clone(), diff_against_org_files(report, org_files)));
             }
         }
     }
@@ -747,9 +883,7 @@ pub fn build_push_request(report: &ScanReport, scope: &str) -> Result<GatePinPus
     let mut pins = Vec::with_capacity(report.files.len());
     for (path, hash) in &report.files {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!(
-                "refusing to push non-regular/escaping entry `{path}` (digest `{hash}`)"
-            );
+            bail!("refusing to push non-regular/escaping entry `{path}` (digest `{hash}`)");
         }
         let (kind, name) = classify_gate_file(path);
         pins.push(GatePinPushEntry {
@@ -989,7 +1123,10 @@ mod tests {
             Some("gitlab.com/group/subgroup/proj")
         );
         assert_eq!(normalize_git_remote_url("/local/filesystem/path"), None);
-        assert_eq!(normalize_git_remote_url("https://github.com/only-owner"), None);
+        assert_eq!(
+            normalize_git_remote_url("https://github.com/only-owner"),
+            None
+        );
     }
 
     #[test]
@@ -1123,6 +1260,7 @@ mod tests {
             serde_json::to_vec(&CloudConfig {
                 server: "https://taint.example.com".into(),
                 server_pubkey_b64: org_pub_b64.clone(),
+                kind: String::new(),
                 api_token: None,
                 admin_token: None,
             })
@@ -1146,17 +1284,19 @@ mod tests {
         fs::write(&org_pins_json, serde_json::to_vec(&rogue_env).unwrap()).unwrap();
         match verify_repo_against_org_pins(&canon, &report, &org_pins_json, &cloud_json, None) {
             OrgPinOutcome::InvalidManifest(msg) => {
-                assert!(msg.contains("does not match pinned org public key"), "{msg}");
+                assert!(
+                    msg.contains("does not match pinned org public key"),
+                    "{msg}"
+                );
             }
             other => panic!("expected InvalidManifest, got {other:?}"),
         }
 
         // 3. Tampered pin hash with original signature fails verify_strict.
         let mut tampered_env = valid_env;
-        tampered_env.pins.insert(
-            "github.com/org/repo::CLAUDE.md".into(),
-            "ff".repeat(32),
-        );
+        tampered_env
+            .pins
+            .insert("github.com/org/repo::CLAUDE.md".into(), "ff".repeat(32));
         fs::write(&org_pins_json, serde_json::to_vec(&tampered_env).unwrap()).unwrap();
         match verify_repo_against_org_pins(&canon, &report, &org_pins_json, &cloud_json, None) {
             OrgPinOutcome::InvalidManifest(msg) => {
@@ -1167,5 +1307,79 @@ mod tests {
             }
             other => panic!("expected InvalidManifest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn evaluate_cloud_enrollment_respects_managed_scopes_and_lock_local_policy() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let cloud_json = cfg_dir.path().join("cloud.json");
+        let fleet_json = cfg_dir.path().join("fleet-policy.json");
+
+        let work_repo = tempfile::tempdir().unwrap();
+        let work_root = fs::canonicalize(work_repo.path()).unwrap();
+        fs::create_dir_all(work_root.join(".git")).unwrap();
+        fs::write(
+            work_root.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:AcmeOrg/infra.git\n",
+        )
+        .unwrap();
+
+        let personal_repo = tempfile::tempdir().unwrap();
+        let personal_root = fs::canonicalize(personal_repo.path()).unwrap();
+
+        // 1. Unenrolled -> unmanaged
+        assert_eq!(
+            evaluate_cloud_enrollment_for_repo(&work_root, &cloud_json).unwrap(),
+            CloudGateGovernance::default()
+        );
+
+        // 2. Enrolled developer without scope restriction -> all repos managed, local approve unlocked
+        fs::write(
+            &cloud_json,
+            r#"{"server":"https://taint.example.com","server_pubkey_b64":"AAAA","kind":"developer"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cloud_enrollment_for_repo(&personal_root, &cloud_json).unwrap(),
+            CloudGateGovernance {
+                managed_by_cloud: true,
+                lock_local_approvals: false,
+            }
+        );
+
+        // 3. Scoped fleet policy + lock_local_policy: true -> work repo locked, personal repo unmanaged
+        fs::write(
+            &fleet_json,
+            r#"{"lock_local_policy":true,"managed_remotes":["github.com/acmeorg/*"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cloud_enrollment_for_repo(&work_root, &cloud_json).unwrap(),
+            CloudGateGovernance {
+                managed_by_cloud: true,
+                lock_local_approvals: true,
+            }
+        );
+        assert_eq!(
+            evaluate_cloud_enrollment_for_repo(&personal_root, &cloud_json).unwrap(),
+            CloudGateGovernance {
+                managed_by_cloud: false,
+                lock_local_approvals: false,
+            }
+        );
+
+        // 4. Standalone agent (`kind: "agent"`) -> always managed and locked
+        fs::write(
+            &cloud_json,
+            r#"{"server":"https://taint.example.com","server_pubkey_b64":"AAAA","kind":"agent"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cloud_enrollment_for_repo(&personal_root, &cloud_json).unwrap(),
+            CloudGateGovernance {
+                managed_by_cloud: true,
+                lock_local_approvals: true,
+            }
+        );
     }
 }

@@ -19,8 +19,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::cloud_pins::{
-    OrgPinOutcome, default_cloud_config_path, default_org_pins_path, push_gate_pins,
-    resolve_org_check_root, verify_repo_against_org_pins,
+    CloudGateGovernance, OrgPinOutcome, default_cloud_config_path, default_org_pins_path,
+    evaluate_cloud_enrollment_for_repo, push_gate_pins, resolve_org_check_root,
+    verify_repo_against_org_pins,
 };
 use crate::install::{Harness, install_harness};
 use crate::scanner::{
@@ -377,6 +378,72 @@ fn try_org_pins(repo_root: &Path, report: &ScanReport, opts: &CheckOpts<'_>) -> 
     verify_repo_against_org_pins(repo_root, report, org_pins, cloud_cfg, opts.org_pubkey)
 }
 
+fn cloud_governance_for(repo_root: &Path, opts: &CheckOpts<'_>) -> CloudGateGovernance {
+    opts.cloud_config_path
+        .and_then(|p| evaluate_cloud_enrollment_for_repo(repo_root, p).ok())
+        .unwrap_or_default()
+}
+
+fn enforce_cloud_approve_governance(
+    scanned: &[(PathBuf, ScanReport, Option<RepoApproval>)],
+    force: bool,
+    push: bool,
+    cloud_cfg_path: Option<&Path>,
+    org_pins_path: Option<&Path>,
+    org_pubkey: Option<&str>,
+) -> Result<()> {
+    let Some(cfg_path) = cloud_cfg_path else {
+        return Ok(());
+    };
+    for (target, report, _) in scanned {
+        let gov = evaluate_cloud_enrollment_for_repo(target, cfg_path)?;
+        if !gov.managed_by_cloud {
+            continue;
+        }
+        if force {
+            if report.high_count() > 0 {
+                bail!(
+                    "refusing `--force` on cloud-enrolled endpoint ({}): {} HIGH-severity static finding(s) cannot be overridden locally; remove the risky config or ask a cloud admin to pin it via `agent-gate push --force` / agent-taint-cloud",
+                    report.repo_root,
+                    report.high_count()
+                );
+            }
+            bail!(
+                "refusing `--force` on cloud-enrolled endpoint ({}): `--force` is disabled on cloud-enrolled machines (0 HIGH static findings detected; run `agent-gate approve` without `--force`)",
+                report.repo_root
+            );
+        }
+        if gov.lock_local_approvals {
+            bail!(
+                "refusing local `agent-gate approve` for {}: local approvals are locked by cloud fleet policy (only org-signed `gate-pins:v1` pins from agent-taint-cloud are permitted)",
+                report.repo_root
+            );
+        }
+        if !push
+            && let Some(org_pins) = org_pins_path
+        {
+            match verify_repo_against_org_pins(target, report, org_pins, cfg_path, org_pubkey) {
+                OrgPinOutcome::Drifted { scope, version, .. } => {
+                    bail!(
+                        "refusing local `agent-gate approve` for {}: scope `{scope}` is centrally pinned in org-signed `gate-pins:v1` (v{version}) with different hashes; local approvals cannot override org pins",
+                        report.repo_root
+                    );
+                }
+                OrgPinOutcome::InvalidManifest(reason) => {
+                    bail!(
+                        "refusing local `agent-gate approve` for {}: org-signed `gate-pins:v1` manifest failed verification ({reason})",
+                        report.repo_root
+                    );
+                }
+                OrgPinOutcome::NotConfigured
+                | OrgPinOutcome::Approved { .. }
+                | OrgPinOutcome::ScopeNotPinned { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_org_pin_diagnostics(outcome: &OrgPinOutcome, details: &mut Vec<String>) {
     match outcome {
         OrgPinOutcome::NotConfigured | OrgPinOutcome::Approved { .. } => {}
@@ -646,16 +713,25 @@ fn evaluate_check_with_targets(
                     );
                 }
                 OrgPinOutcome::NotConfigured | OrgPinOutcome::ScopeNotPinned { .. } => {
-                    // Fall through to `load_verified` to produce the standard missing-store error.
-                    let _ = load_verified(
-                        opts.store_path,
-                        opts.verify,
-                        opts.gpg_signer,
-                        opts.allowed_signers,
-                        opts.principal,
-                        opts.quiet,
-                    )?;
-                    unreachable!("load_verified must fail when store_path does not exist");
+                    if cloud_governance_for(check_root, opts).lock_local_approvals {
+                        report = candidate_report;
+                        ok = false;
+                        summary = format!(
+                            "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
+                            report.repo_root
+                        );
+                    } else {
+                        // Fall through to `load_verified` to produce the standard missing-store error.
+                        let _ = load_verified(
+                            opts.store_path,
+                            opts.verify,
+                            opts.gpg_signer,
+                            opts.allowed_signers,
+                            opts.principal,
+                            opts.quiet,
+                        )?;
+                        unreachable!("load_verified must fail when store_path does not exist");
+                    }
                 }
             }
         } else {
@@ -692,17 +768,25 @@ fn evaluate_check_with_targets(
                                 report.files.len()
                             );
                         } else {
+                            let gov = cloud_governance_for(check_root, opts);
                             report = if check_root == canon_path {
                                 candidate_report
                             } else {
                                 scan_repo(&canon_path)?
                             };
                             ok = false;
-                            summary = format!(
-                                "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
-                                report.repo_root,
-                                opts.store_path.display()
-                            );
+                            summary = if gov.lock_local_approvals {
+                                format!(
+                                    "Cloud fleet policy: FAIL (local approvals locked; repo {} must be pinned in org-signed gate-pins:v1)",
+                                    report.repo_root
+                                )
+                            } else {
+                                format!(
+                                    "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
+                                    report.repo_root,
+                                    opts.store_path.display()
+                                )
+                            };
                             append_org_pin_diagnostics(&org_outcome, &mut details);
                         }
                     }
@@ -783,31 +867,62 @@ fn evaluate_check_with_targets(
                         );
                         details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
                     } else {
-                        let diff = diff_against_approval(&report, approval);
-                        if diff.is_clean() {
-                            ok = true;
-                            summary = format!(
-                                "Local approval ({}): PASS ({} files verified)",
-                                opts.verify,
-                                report.files.len()
-                            );
-                        } else {
-                            let org_outcome = try_org_pins(&root, &report, opts);
-                            if let OrgPinOutcome::Approved { scope, version } = org_outcome {
+                        let gov = cloud_governance_for(&root, opts);
+                        let org_outcome = try_org_pins(&root, &report, opts);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { scope, version } => {
                                 ok = true;
                                 summary = format!(
                                     "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
                                     report.files.len()
                                 );
-                            } else {
+                            }
+                            OrgPinOutcome::Drifted {
+                                ref scope,
+                                version,
+                                ref changes,
+                            } => {
                                 ok = false;
                                 summary = format!(
-                                    "Local approval ({}): FAIL ({} change(s) detected)",
-                                    opts.verify,
-                                    diff.changes.len()
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin; local approval cannot override)",
+                                    changes.len()
                                 );
-                                details.extend(diff.changes.iter().map(format_file_change));
-                                append_org_pin_diagnostics(&org_outcome, &mut details);
+                                details.extend(changes.iter().map(format_file_change));
+                            }
+                            OrgPinOutcome::InvalidManifest(ref reason) => {
+                                ok = false;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                            }
+                            OrgPinOutcome::NotConfigured | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                if gov.lock_local_approvals {
+                                    ok = false;
+                                    summary = format!(
+                                        "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
+                                        report.repo_root
+                                    );
+                                    append_org_pin_diagnostics(&org_outcome, &mut details);
+                                } else {
+                                    let diff = diff_against_approval(&report, approval);
+                                    if diff.is_clean() {
+                                        ok = true;
+                                        summary = format!(
+                                            "Local approval ({}): PASS ({} files verified)",
+                                            opts.verify,
+                                            report.files.len()
+                                        );
+                                    } else {
+                                        ok = false;
+                                        summary = format!(
+                                            "Local approval ({}): FAIL ({} change(s) detected)",
+                                            opts.verify,
+                                            diff.changes.len()
+                                        );
+                                        details.extend(diff.changes.iter().map(format_file_change));
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                    }
+                                }
                             }
                         }
                     }
@@ -871,28 +986,71 @@ fn evaluate_check_with_targets(
                                 } => {
                                     if verified_roots.insert(sub_root.clone()) {
                                         let sub_rep = scan_repo(&sub_root)?;
-                                        let diff = diff_against_approval(&sub_rep, sub_approval);
-                                        if !diff.is_clean() {
-                                            let org_outcome =
-                                                try_org_pins(&sub_root, &sub_rep, opts);
-                                            if !matches!(org_outcome, OrgPinOutcome::Approved { .. })
-                                            {
+                                        let sub_gov = cloud_governance_for(&sub_root, opts);
+                                        let org_outcome =
+                                            try_org_pins(&sub_root, &sub_rep, opts);
+                                        match org_outcome {
+                                            OrgPinOutcome::Approved { .. } => {}
+                                            OrgPinOutcome::Drifted {
+                                                ref scope,
+                                                version,
+                                                ref changes,
+                                            } => {
                                                 report = sub_rep;
                                                 ok = false;
                                                 summary = format!(
-                                                    "Local approval ({}): FAIL ({} change(s) detected in {})",
-                                                    opts.verify,
-                                                    diff.changes.len(),
+                                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin in {}; local approval cannot override)",
+                                                    changes.len(),
                                                     sub_root.display()
                                                 );
                                                 details.extend(
-                                                    diff.changes.iter().map(format_file_change),
-                                                );
-                                                append_org_pin_diagnostics(
-                                                    &org_outcome,
-                                                    &mut details,
+                                                    changes.iter().map(format_file_change),
                                                 );
                                                 break;
+                                            }
+                                            OrgPinOutcome::InvalidManifest(ref reason) => {
+                                                report = sub_rep;
+                                                ok = false;
+                                                summary = format!(
+                                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                                );
+                                                break;
+                                            }
+                                            OrgPinOutcome::NotConfigured
+                                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                                if sub_gov.lock_local_approvals {
+                                                    report = sub_rep;
+                                                    ok = false;
+                                                    summary = format!(
+                                                        "Cloud fleet policy: FAIL (local approvals locked; nested repo {} is not pinned in org-signed gate-pins:v1)",
+                                                        sub_root.display()
+                                                    );
+                                                    append_org_pin_diagnostics(
+                                                        &org_outcome,
+                                                        &mut details,
+                                                    );
+                                                    break;
+                                                }
+                                                let diff =
+                                                    diff_against_approval(&sub_rep, sub_approval);
+                                                if !diff.is_clean() {
+                                                    report = sub_rep;
+                                                    ok = false;
+                                                    summary = format!(
+                                                        "Local approval ({}): FAIL ({} change(s) detected in {})",
+                                                        opts.verify,
+                                                        diff.changes.len(),
+                                                        sub_root.display()
+                                                    );
+                                                    details.extend(
+                                                        diff.changes.iter().map(format_file_change),
+                                                    );
+                                                    append_org_pin_diagnostics(
+                                                        &org_outcome,
+                                                        &mut details,
+                                                    );
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -1494,6 +1652,15 @@ fn real_main() -> Result<ExitCode> {
                 }
             }
 
+            enforce_cloud_approve_governance(
+                &scanned,
+                force,
+                push,
+                cloud_config_path.as_deref(),
+                org_pins_path.as_deref(),
+                org_pubkey.as_deref(),
+            )?;
+
             let total_high: usize = scanned.iter().map(|(_, r, _)| r.high_count()).sum();
             if total_high > 0 && !force {
                 if scanned.len() == 1 {
@@ -2018,6 +2185,7 @@ mod tests {
             serde_json::to_vec(&CloudConfig {
                 server: "https://taint.example.com".into(),
                 server_pubkey_b64: org_pubkey_b64.clone(),
+                kind: String::new(),
                 api_token: None,
                 admin_token: None,
             })
@@ -2349,5 +2517,192 @@ mod tests {
             "must block reading into tampered nested repo"
         );
         assert!(blocked_tamper.summary.contains("change(s) detected in"));
+    }
+
+    #[test]
+    fn cloud_enrolled_governance_blocks_force_blocks_local_override_of_org_pin_and_respects_lock_local() {
+        use crate::cloud_pins::{CloudConfig, OrgPinsEnvelope, canonical_gate_pins_message};
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::collections::BTreeMap;
+
+        let org_key = SigningKey::from_bytes(&[77u8; 32]);
+        let org_pubkey_b64 = B64.encode(org_key.verifying_key().to_bytes());
+
+        let repo = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:AcmeOrg/infra.git\n",
+        )
+        .unwrap();
+        fs::write(root.join("CLAUDE.md"), "# Org-approved v1\n").unwrap();
+
+        let org_scan = scan_repo(&root).unwrap();
+        let mut org_pins_map = BTreeMap::new();
+        for (rel, hash) in &org_scan.files {
+            org_pins_map.insert(format!("github.com/acmeorg/infra::{rel}"), hash.clone());
+        }
+        let msg = canonical_gate_pins_message(2, "2026-12-16T00:00:00Z", &org_pins_map).unwrap();
+        let sig = org_key.sign(msg.as_bytes());
+        let env = OrgPinsEnvelope {
+            version: 2,
+            updated_at: "2026-12-16T00:00:00Z".into(),
+            pins: org_pins_map,
+            server_pubkey_b64: org_pubkey_b64.clone(),
+            signature_b64: B64.encode(sig.to_bytes()),
+        };
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let store_path = cfg_dir.path().join("approved.json");
+        let org_pins_path = cfg_dir.path().join("org-pins.json");
+        let cloud_cfg_path = cfg_dir.path().join("cloud.json");
+        let fleet_policy_path = cfg_dir.path().join("fleet-policy.json");
+
+        fs::write(&org_pins_path, serde_json::to_vec(&env).unwrap()).unwrap();
+        fs::write(
+            &cloud_cfg_path,
+            serde_json::to_vec(&CloudConfig {
+                server: "https://taint.example.com".into(),
+                server_pubkey_b64: org_pubkey_b64,
+                kind: "developer".into(),
+                api_token: None,
+                admin_token: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Enrolled user modifies CLAUDE.md and tries to override via local `approved.json`:
+        //    - `enforce_cloud_approve_governance` refuses `agent-gate approve` AND `--force`!
+        //    - Even if local `approved.json` already has the modified hash signed, `evaluate_check` FAILS!
+        fs::write(root.join("CLAUDE.md"), "# Locally modified against org pin!\n").unwrap();
+        let tampered_scan = scan_repo(&root).unwrap();
+        let scanned_vec = vec![(root.clone(), tampered_scan.clone(), None)];
+
+        let force_err = enforce_cloud_approve_governance(
+            &scanned_vec,
+            true,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            force_err.to_string().contains("refusing `--force`"),
+            "{force_err:#}"
+        );
+
+        let override_err = enforce_cloud_approve_governance(
+            &scanned_vec,
+            false,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            override_err
+                .to_string()
+                .contains("local approvals cannot override org pins"),
+            "{override_err:#}"
+        );
+
+        let mut store = ApprovalStore {
+            version: 1,
+            ..Default::default()
+        };
+        store.repos.insert(
+            tampered_scan.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: 10,
+                sign_mode: SignMode::Unsigned,
+                files: tampered_scan.files,
+                permissions: Default::default(),
+            },
+        );
+        save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
+
+        let slab_cfg = SlabConfig {
+            slab_bin: PathBuf::from("slab"),
+            peer: Vec::new(),
+        };
+        let check_opts = CheckOpts {
+            path: &root,
+            store_path: &store_path,
+            org_pins_path: Some(&org_pins_path),
+            cloud_config_path: Some(&cloud_cfg_path),
+            org_pubkey: None,
+            verify: SignMode::Unsigned,
+            gpg_signer: None,
+            allowed_signers: None,
+            principal: None,
+            policy_feed: None,
+            min_seq: None,
+            record: false,
+            wallet: None,
+            quiet: true,
+            verbose: false,
+            slab_cfg: &slab_cfg,
+        };
+        let bypass_attempt = evaluate_check(&check_opts).unwrap();
+        assert!(
+            !bypass_attempt.ok,
+            "local approved.json must NEVER override a drifted org pin"
+        );
+        assert!(
+            bypass_attempt
+                .summary
+                .contains("local approval cannot override")
+        );
+
+        // 2. When `lock_local_policy: true` is active in fleet-policy.json, even an unpinned
+        //    personal/scratch repo cannot be locally approved or run from local `approved.json`.
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch_root = fs::canonicalize(scratch.path()).unwrap();
+        fs::write(scratch_root.join("CLAUDE.md"), "# Scratch repo\n").unwrap();
+        let scratch_scan = scan_repo(&scratch_root).unwrap();
+        store.repos.insert(
+            scratch_scan.repo_root.clone(),
+            RepoApproval {
+                approved_at_unix: 11,
+                sign_mode: SignMode::Unsigned,
+                files: scratch_scan.files.clone(),
+                permissions: Default::default(),
+            },
+        );
+        save_and_sign(&store_path, &store, SignMode::Unsigned, None, None).unwrap();
+
+        // Unlocked developer: unpinned scratch repo passes via local approved.json (without --force)
+        let scratch_opts = CheckOpts {
+            path: &scratch_root,
+            ..check_opts
+        };
+        assert!(evaluate_check(&scratch_opts).unwrap().ok);
+
+        // Locked developer (`lock_local_policy: true`): unpinned repo is blocked and `approve` is refused!
+        fs::write(&fleet_policy_path, r#"{"lock_local_policy":true}"#).unwrap();
+        let locked_approve = enforce_cloud_approve_governance(
+            &[(scratch_root.clone(), scratch_scan, None)],
+            false,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            locked_approve
+                .to_string()
+                .contains("locked by cloud fleet policy"),
+            "{locked_approve:#}"
+        );
+        let locked_check = evaluate_check(&scratch_opts).unwrap();
+        assert!(!locked_check.ok);
+        assert!(locked_check.summary.contains("local approvals locked"));
     }
 }
