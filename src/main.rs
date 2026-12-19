@@ -19,11 +19,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::cloud_pins::{
-    CloudGateGovernance, OrgPinOutcome, default_cloud_config_path, default_org_pins_path,
-    evaluate_cloud_enrollment_for_repo, push_gate_pins, resolve_org_check_root,
-    verify_repo_against_org_pins,
+    CloudGateGovernance, CloudGateMode, OrgPinOutcome, default_cloud_config_path,
+    default_org_pins_path, evaluate_cloud_enrollment_for_repo, push_gate_pins,
+    resolve_org_check_root, trusted_os_home_dir, verify_repo_against_org_pins,
+    verify_repo_against_org_pins_with_home,
 };
-use crate::install::{Harness, install_harness};
+use crate::install::{Harness, InstallOptions, install_targets, shell_quote_arg, uninstall_targets};
 use crate::scanner::{
     ScanReport, discover_recursive_targets, has_agent_config_candidates, scan_repo,
     should_skip_walk_dir,
@@ -250,6 +251,12 @@ enum Cmd {
         /// Local signature verification mode (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
+        /// Optional SSH allowed_signers file to pin in generated `agent-gate run` wrappers (`--verify ssh`)
+        #[arg(long)]
+        allowed_signers: Option<PathBuf>,
+        /// Optional SSH principal name to pin in generated `agent-gate run` wrappers (`--verify ssh`)
+        #[arg(long)]
+        principal: Option<String>,
         /// Commands to wrap (default: claude opencode agy)
         commands: Vec<String>,
     },
@@ -280,20 +287,38 @@ enum Cmd {
         #[arg(long)]
         audit: bool,
     },
-    /// Install user-level plugin/hook for Claude Code, Antigravity (agy), or OpenCode
+    /// Install or refresh user-level plugin/hook for Claude Code, Cursor, VS Code, Antigravity (agy), OpenCode, Codex, or Gemini
     Install {
-        /// Target AI coding harness
+        /// Target AI coding harness (omit to refresh installed harnesses, or pass `all` / `--all` for all detected harnesses)
         #[arg(value_enum)]
-        harness: Harness,
+        harness: Option<Harness>,
+        /// Install/refresh hooks across all detected AI coding harnesses on this machine
+        #[arg(long)]
+        all: bool,
         /// Verification mode the hook will enforce (default: gpg)
         #[arg(long, value_enum, default_value_t = SignMode::Gpg)]
         verify: SignMode,
         /// Full GPG fingerprint the hook requires the approval store to be signed by
         #[arg(long)]
         gpg_key: Option<String>,
+        /// Optional SSH allowed_signers file to pin in installed hooks (`--verify ssh`)
+        #[arg(long)]
+        allowed_signers: Option<PathBuf>,
+        /// Optional SSH principal name to pin in installed hooks (`--verify ssh`)
+        #[arg(long)]
+        principal: Option<String>,
         /// Install hook in audit/learn mode (logs would-be blocks without blocking)
         #[arg(long)]
         audit: bool,
+    },
+    /// Remove user-level `agent-gate` hooks/plugins while preserving `agent-taint` and user settings
+    Uninstall {
+        /// Target AI coding harness (omit or pass `all` / `--all` to uninstall from all harnesses)
+        #[arg(value_enum)]
+        harness: Option<Harness>,
+        /// Uninstall `agent-gate` hooks across all harnesses
+        #[arg(long)]
+        all: bool,
     },
     /// [experimental] Manage Slab-backed policy feeds
     Slab {
@@ -334,6 +359,12 @@ enum HookHarness {
     Vscode,
     /// Antigravity lifecycle hook (stdin JSON with cwd/workspacePaths & hookEventName; stdout JSON decision)
     Agy,
+    /// OpenCode plugin lifecycle hook (stdin JSON with cwd/directory; exit code 2 blocks on failure)
+    Opencode,
+    /// OpenAI Codex CLI lifecycle hook (~/.codex/hooks.json PreToolUse; JSON hookSpecificOutput + exit 2 on failure)
+    Codex,
+    /// Google Gemini CLI lifecycle hook (~/.gemini/settings.json BeforeTool; JSON decision + exit 2 on failure)
+    Gemini,
 }
 
 fn peek_previous_repo_approval(store_path: &Path, repo_root: &str) -> Option<RepoApproval> {
@@ -348,6 +379,7 @@ struct CheckOpts<'a> {
     org_pins_path: Option<&'a Path>,
     cloud_config_path: Option<&'a Path>,
     org_pubkey: Option<&'a str>,
+    home_override: Option<&'a Path>,
     verify: SignMode,
     gpg_signer: Option<&'a str>,
     allowed_signers: Option<&'a Path>,
@@ -375,18 +407,27 @@ fn try_org_pins(repo_root: &Path, report: &ScanReport, opts: &CheckOpts<'_>) -> 
     };
     let empty_cloud = Path::new("");
     let cloud_cfg = opts.cloud_config_path.unwrap_or(empty_cloud);
-    verify_repo_against_org_pins(repo_root, report, org_pins, cloud_cfg, opts.org_pubkey)
+    verify_repo_against_org_pins_with_home(
+        repo_root,
+        report,
+        org_pins,
+        cloud_cfg,
+        opts.org_pubkey,
+        opts.home_override,
+    )
 }
 
-fn cloud_governance_for(repo_root: &Path, opts: &CheckOpts<'_>) -> CloudGateGovernance {
-    opts.cloud_config_path
-        .and_then(|p| evaluate_cloud_enrollment_for_repo(repo_root, p).ok())
-        .unwrap_or_default()
+fn cloud_governance_for(repo_root: &Path, opts: &CheckOpts<'_>) -> Result<CloudGateGovernance> {
+    match opts.cloud_config_path {
+        Some(p) => evaluate_cloud_enrollment_for_repo(repo_root, p),
+        None => Ok(CloudGateGovernance::default()),
+    }
 }
 
 fn enforce_cloud_approve_governance(
     scanned: &[(PathBuf, ScanReport, Option<RepoApproval>)],
     force: bool,
+    sign: SignMode,
     push: bool,
     cloud_cfg_path: Option<&Path>,
     org_pins_path: Option<&Path>,
@@ -400,24 +441,35 @@ fn enforce_cloud_approve_governance(
         if !gov.managed_by_cloud {
             continue;
         }
-        if force {
-            if report.high_count() > 0 {
-                bail!(
-                    "refusing `--force` on cloud-enrolled endpoint ({}): {} HIGH-severity static finding(s) cannot be overridden locally; remove the risky config or ask a cloud admin to pin it via `agent-gate push --force` / agent-taint-cloud",
-                    report.repo_root,
-                    report.high_count()
-                );
-            }
+        if gov.lock_local_approvals {
             bail!(
-                "refusing `--force` on cloud-enrolled endpoint ({}): `--force` is disabled on cloud-enrolled machines (0 HIGH static findings detected; run `agent-gate approve` without `--force`)",
+                "refusing local `agent-gate approve` for {}: local approvals are locked by cloud fleet policy (`gate_mode: org_locked`; only org-signed `gate-pins:v1` pins from agent-taint-cloud are permitted)",
                 report.repo_root
             );
         }
-        if gov.lock_local_approvals {
-            bail!(
-                "refusing local `agent-gate approve` for {}: local approvals are locked by cloud fleet policy (only org-signed `gate-pins:v1` pins from agent-taint-cloud are permitted)",
-                report.repo_root
-            );
+        if force {
+            if gov.gate_mode == CloudGateMode::AllowGpgForce {
+                if sign == SignMode::Unsigned {
+                    bail!(
+                        "refusing `--force` with `--sign unsigned` on cloud-enrolled endpoint ({}): `gate_mode: allow_gpg_force` requires a cryptographic GPG or SSH signature",
+                        report.repo_root
+                    );
+                }
+            } else {
+                if report.high_count() > 0 {
+                    bail!(
+                        "refusing `--force` on cloud-enrolled endpoint ({}): {} HIGH-severity static finding(s) cannot be overridden locally under `gate_mode: {:?}`; remove the risky config, pin via `agent-gate push --force`, or switch `gate_mode` to `allow_gpg_force` in Policies & Templates on agent-taint-cloud",
+                        report.repo_root,
+                        report.high_count(),
+                        gov.gate_mode
+                    );
+                }
+                bail!(
+                    "refusing `--force` on cloud-enrolled endpoint ({}): `--force` is disabled under `gate_mode: {:?}` (0 HIGH static findings detected; run `agent-gate approve` without `--force`)",
+                    report.repo_root,
+                    gov.gate_mode
+                );
+            }
         }
         if !push
             && let Some(org_pins) = org_pins_path
@@ -620,21 +672,33 @@ fn resolve_approve_targets(
 struct CheckOutcome {
     report: ScanReport,
     ok: bool,
+    hard_tamper_block: bool,
     header_lines: Vec<String>,
     summary: String,
     details: Vec<String>,
 }
 
 /// Changes to agent-taint since it was pinned at approval; `None` when not pinned or unchanged.
-fn guard_changes(store: &ApprovalStore) -> Option<Vec<String>> {
+fn guard_changes(store: &ApprovalStore, home_override: Option<&Path>) -> Option<Vec<String>> {
     let approved = store.guards.as_ref()?;
-    let home = install::home_dir().ok()?;
+    let home_buf;
+    let home = match home_override {
+        Some(h) => h,
+        None => {
+            home_buf = trusted_os_home_dir().ok()?;
+            home_buf.as_path()
+        }
+    };
     let changed = guards::diff_with_allowlist(
         approved,
-        &guards::snapshot(&home),
+        &guards::snapshot(home),
         &store.allowed_guard_hashes,
     );
     (!changed.is_empty()).then_some(changed)
+}
+
+fn is_clean_zero_config_report(report: &ScanReport) -> bool {
+    report.files.is_empty() && report.findings.is_empty()
 }
 
 fn evaluate_check(opts: &CheckOpts<'_>) -> Result<CheckOutcome> {
@@ -649,6 +713,7 @@ fn evaluate_check_with_targets(
     let mut details = Vec::new();
     let mut report;
     let mut ok;
+    let mut hard_tamper_block = false;
     let mut summary;
 
     if let Some(feed) = opts.policy_feed {
@@ -676,6 +741,8 @@ fn evaluate_check_with_targets(
     } else {
         let canon_path = fs::canonicalize(opts.path)
             .with_context(|| format!("cannot resolve repo path {}", opts.path.display()))?;
+        let mut checked_root: Option<PathBuf> = None;
+        let mut loaded_store: Option<ApprovalStore> = None;
 
         if !opts.store_path.exists() {
             let org_root = resolve_org_check_root(&canon_path)?;
@@ -683,6 +750,7 @@ fn evaluate_check_with_targets(
             let candidate_report = scan_repo(check_root)?;
             match try_org_pins(check_root, &candidate_report, opts) {
                 OrgPinOutcome::Approved { scope, version } => {
+                    checked_root = Some(check_root.to_path_buf());
                     report = candidate_report;
                     ok = true;
                     summary = format!(
@@ -697,6 +765,7 @@ fn evaluate_check_with_targets(
                 } => {
                     report = candidate_report;
                     ok = false;
+                    hard_tamper_block = true;
                     summary = format!(
                         "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) detected; no local store at {})",
                         changes.len(),
@@ -707,18 +776,40 @@ fn evaluate_check_with_targets(
                 OrgPinOutcome::InvalidManifest(reason) => {
                     report = candidate_report;
                     ok = false;
+                    hard_tamper_block = true;
                     summary = format!(
                         "Org-signed approval (gate-pins:v1): FAIL ({reason}; no local store at {})",
                         opts.store_path.display()
                     );
                 }
-                OrgPinOutcome::NotConfigured | OrgPinOutcome::ScopeNotPinned { .. } => {
-                    if cloud_governance_for(check_root, opts).lock_local_approvals {
+                ref org_outcome @ (OrgPinOutcome::NotConfigured
+                | OrgPinOutcome::ScopeNotPinned { .. }) => {
+                    let gov = cloud_governance_for(check_root, opts)?;
+                    if gov.lock_local_approvals {
+                        if let OrgPinOutcome::ScopeNotPinned { version, .. } = org_outcome
+                            && is_clean_zero_config_report(&candidate_report)
+                        {
+                            checked_root = Some(check_root.to_path_buf());
+                            report = candidate_report;
+                            ok = true;
+                            summary = format!(
+                                "Org-signed approval (gate-pins:v1, v{version}, org_locked): PASS (clean repository with 0 agent config files)"
+                            );
+                        } else {
+                            report = candidate_report;
+                            ok = false;
+                            summary = format!(
+                                "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
+                                report.repo_root
+                            );
+                            append_org_pin_diagnostics(org_outcome, &mut details);
+                        }
+                    } else if gov.managed_by_cloud && gov.gate_mode == CloudGateMode::Audit {
                         report = candidate_report;
                         ok = false;
                         summary = format!(
-                            "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
-                            report.repo_root
+                            "Local approval: FAIL (no approval store at {}; run `agent-gate approve`)",
+                            opts.store_path.display()
                         );
                     } else {
                         // Fall through to `load_verified` to produce the standard missing-store error.
@@ -743,13 +834,14 @@ fn evaluate_check_with_targets(
                 opts.principal,
                 opts.quiet,
             )?;
-            let runtime_guard_err = guard_changes(&store);
+            let runtime_guard_err = guard_changes(&store, opts.home_override);
 
             match resolve_approved_root(&canon_path, &store)? {
                 ApprovedRoot::NotApproved => {
                     if let Some(changed) = runtime_guard_err {
                         report = scan_repo(&canon_path)?;
                         ok = false;
+                        hard_tamper_block = true;
                         summary = format!(
                             "Runtime guard: FAIL ({} change(s) to agent-taint since approval; run `agent-gate refresh-guards` after upgrading)",
                             changed.len()
@@ -760,34 +852,73 @@ fn evaluate_check_with_targets(
                         let check_root = org_root.as_deref().unwrap_or(&canon_path);
                         let candidate_report = scan_repo(check_root)?;
                         let org_outcome = try_org_pins(check_root, &candidate_report, opts);
-                        if let OrgPinOutcome::Approved { scope, version } = org_outcome {
-                            report = candidate_report;
-                            ok = true;
-                            summary = format!(
-                                "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
-                                report.files.len()
-                            );
-                        } else {
-                            let gov = cloud_governance_for(check_root, opts);
-                            report = if check_root == canon_path {
-                                candidate_report
-                            } else {
-                                scan_repo(&canon_path)?
-                            };
-                            ok = false;
-                            summary = if gov.lock_local_approvals {
-                                format!(
-                                    "Cloud fleet policy: FAIL (local approvals locked; repo {} must be pinned in org-signed gate-pins:v1)",
-                                    report.repo_root
-                                )
-                            } else {
-                                format!(
-                                    "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
-                                    report.repo_root,
-                                    opts.store_path.display()
-                                )
-                            };
-                            append_org_pin_diagnostics(&org_outcome, &mut details);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { scope, version } => {
+                                checked_root = Some(check_root.to_path_buf());
+                                report = candidate_report;
+                                ok = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
+                                    report.files.len()
+                                );
+                            }
+                            OrgPinOutcome::Drifted {
+                                scope,
+                                version,
+                                changes,
+                            } => {
+                                report = candidate_report;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin)",
+                                    changes.len()
+                                );
+                                details.extend(changes.iter().map(format_file_change));
+                            }
+                            OrgPinOutcome::InvalidManifest(reason) => {
+                                report = candidate_report;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                            }
+                            OrgPinOutcome::NotConfigured
+                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                let gov = cloud_governance_for(check_root, opts)?;
+                                if let OrgPinOutcome::ScopeNotPinned { version, .. } = org_outcome
+                                    && gov.lock_local_approvals
+                                    && is_clean_zero_config_report(&candidate_report)
+                                {
+                                    checked_root = Some(check_root.to_path_buf());
+                                    report = candidate_report;
+                                    ok = true;
+                                    summary = format!(
+                                        "Org-signed approval (gate-pins:v1, v{version}, org_locked): PASS (clean repository with 0 agent config files)"
+                                    );
+                                } else {
+                                    report = if check_root == canon_path {
+                                        candidate_report
+                                    } else {
+                                        scan_repo(&canon_path)?
+                                    };
+                                    ok = false;
+                                    summary = if gov.lock_local_approvals {
+                                        format!(
+                                            "Cloud fleet policy: FAIL (local approvals locked; repo {} must be pinned in org-signed gate-pins:v1)",
+                                            report.repo_root
+                                        )
+                                    } else {
+                                        format!(
+                                            "Local approval: FAIL (repo {} not approved in {}; run `agent-gate approve`)",
+                                            report.repo_root,
+                                            opts.store_path.display()
+                                        )
+                                    };
+                                    append_org_pin_diagnostics(&org_outcome, &mut details);
+                                }
+                            }
                         }
                     }
                 }
@@ -798,6 +929,7 @@ fn evaluate_check_with_targets(
                     report = scan_repo(&nested_root)?;
                     if let Some(changed) = runtime_guard_err {
                         ok = false;
+                        hard_tamper_block = true;
                         summary = format!(
                             "Runtime guard: FAIL ({} change(s) to agent-taint since approval; run `agent-gate refresh-guards` after upgrading)",
                             changed.len()
@@ -805,21 +937,65 @@ fn evaluate_check_with_targets(
                         details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
                     } else {
                         let org_outcome = try_org_pins(&nested_root, &report, opts);
-                        if let OrgPinOutcome::Approved { scope, version } = org_outcome {
-                            ok = true;
-                            summary = format!(
-                                "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
-                                report.files.len()
-                            );
-                        } else {
-                            ok = false;
-                            summary = format!(
-                                "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
-                                nested_root.display(),
-                                ancestor.display(),
-                                nested_root.display()
-                            );
-                            append_org_pin_diagnostics(&org_outcome, &mut details);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { scope, version } => {
+                                checked_root = Some(nested_root);
+                                ok = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
+                                    report.files.len()
+                                );
+                            }
+                            OrgPinOutcome::Drifted {
+                                scope,
+                                version,
+                                changes,
+                            } => {
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin)",
+                                    changes.len()
+                                );
+                                details.extend(changes.iter().map(format_file_change));
+                            }
+                            OrgPinOutcome::InvalidManifest(reason) => {
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                            }
+                            OrgPinOutcome::NotConfigured
+                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                let gov = cloud_governance_for(&nested_root, opts)?;
+                                if let OrgPinOutcome::ScopeNotPinned { version, .. } = org_outcome
+                                    && gov.lock_local_approvals
+                                    && is_clean_zero_config_report(&report)
+                                {
+                                    checked_root = Some(nested_root);
+                                    ok = true;
+                                    summary = format!(
+                                        "Org-signed approval (gate-pins:v1, v{version}, org_locked): PASS (clean nested repository with 0 agent config files)"
+                                    );
+                                } else {
+                                    ok = false;
+                                    summary = if gov.lock_local_approvals {
+                                        format!(
+                                            "Cloud fleet policy: FAIL (local approvals locked; nested repo {} must be pinned in org-signed gate-pins:v1)",
+                                            nested_root.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
+                                            nested_root.display(),
+                                            ancestor.display(),
+                                            nested_root.display()
+                                        )
+                                    };
+                                    append_org_pin_diagnostics(&org_outcome, &mut details);
+                                }
+                            }
                         }
                     }
                 }
@@ -831,6 +1007,7 @@ fn evaluate_check_with_targets(
                     report = scan_repo(&subdir)?;
                     if let Some(changed) = runtime_guard_err {
                         ok = false;
+                        hard_tamper_block = true;
                         summary = format!(
                             "Runtime guard: FAIL ({} change(s) to agent-taint since approval; run `agent-gate refresh-guards` after upgrading)",
                             changed.len()
@@ -838,22 +1015,47 @@ fn evaluate_check_with_targets(
                         details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
                     } else {
                         let org_outcome = try_org_pins(&subdir, &report, opts);
-                        if let OrgPinOutcome::Approved { scope, version } = org_outcome {
-                            ok = true;
-                            summary = format!(
-                                "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
-                                report.files.len()
-                            );
-                        } else {
-                            ok = false;
-                            summary = format!(
-                                "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
-                                subdir.display(),
-                                ancestor.display(),
-                                files.join(", "),
-                                subdir.display()
-                            );
-                            append_org_pin_diagnostics(&org_outcome, &mut details);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { scope, version } => {
+                                checked_root = Some(subdir);
+                                ok = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
+                                    report.files.len()
+                                );
+                            }
+                            OrgPinOutcome::Drifted {
+                                scope,
+                                version,
+                                changes,
+                            } => {
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin)",
+                                    changes.len()
+                                );
+                                details.extend(changes.iter().map(format_file_change));
+                            }
+                            OrgPinOutcome::InvalidManifest(reason) => {
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                            }
+                            OrgPinOutcome::NotConfigured
+                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                ok = false;
+                                summary = format!(
+                                    "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
+                                    subdir.display(),
+                                    ancestor.display(),
+                                    files.join(", "),
+                                    subdir.display()
+                                );
+                                append_org_pin_diagnostics(&org_outcome, &mut details);
+                            }
                         }
                     }
                 }
@@ -861,16 +1063,18 @@ fn evaluate_check_with_targets(
                     report = scan_repo(&root)?;
                     if let Some(changed) = runtime_guard_err {
                         ok = false;
+                        hard_tamper_block = true;
                         summary = format!(
                             "Runtime guard: FAIL ({} change(s) to agent-taint since approval; run `agent-gate refresh-guards` after upgrading)",
                             changed.len()
                         );
                         details.extend(changed.into_iter().map(|c| format!("  ! {c}")));
                     } else {
-                        let gov = cloud_governance_for(&root, opts);
+                        let gov = cloud_governance_for(&root, opts)?;
                         let org_outcome = try_org_pins(&root, &report, opts);
                         match org_outcome {
                             OrgPinOutcome::Approved { scope, version } => {
+                                checked_root = Some(root.clone());
                                 ok = true;
                                 summary = format!(
                                     "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): PASS ({} files verified)",
@@ -883,6 +1087,7 @@ fn evaluate_check_with_targets(
                                 ref changes,
                             } => {
                                 ok = false;
+                                hard_tamper_block = true;
                                 summary = format!(
                                     "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin; local approval cannot override)",
                                     changes.len()
@@ -891,21 +1096,34 @@ fn evaluate_check_with_targets(
                             }
                             OrgPinOutcome::InvalidManifest(ref reason) => {
                                 ok = false;
+                                hard_tamper_block = true;
                                 summary = format!(
                                     "Org-signed approval (gate-pins:v1): FAIL ({reason})"
                                 );
                             }
                             OrgPinOutcome::NotConfigured | OrgPinOutcome::ScopeNotPinned { .. } => {
                                 if gov.lock_local_approvals {
-                                    ok = false;
-                                    summary = format!(
-                                        "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
-                                        report.repo_root
-                                    );
-                                    append_org_pin_diagnostics(&org_outcome, &mut details);
+                                    if let OrgPinOutcome::ScopeNotPinned { version, .. } =
+                                        org_outcome
+                                        && is_clean_zero_config_report(&report)
+                                    {
+                                        checked_root = Some(root.clone());
+                                        ok = true;
+                                        summary = format!(
+                                            "Org-signed approval (gate-pins:v1, v{version}, org_locked): PASS (clean repository with 0 agent config files)"
+                                        );
+                                    } else {
+                                        ok = false;
+                                        summary = format!(
+                                            "Cloud fleet policy: FAIL (local approvals locked; repo {} is not pinned in org-signed gate-pins:v1)",
+                                            report.repo_root
+                                        );
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                    }
                                 } else {
                                     let diff = diff_against_approval(&report, approval);
                                     if diff.is_clean() {
+                                        checked_root = Some(root.clone());
                                         ok = true;
                                         summary = format!(
                                             "Local approval ({}): PASS ({} files verified)",
@@ -926,133 +1144,220 @@ fn evaluate_check_with_targets(
                             }
                         }
                     }
+                }
+            }
+            loaded_store = Some(store);
+        }
 
-                    // When invoked as a PreToolUse hook with tool target paths inside this
-                    // approved workspace, verify those subdirectories against the same loaded
-                    // store so newly appeared `.git` repos or unapproved nested `CLAUDE.md` dirs
-                    // cannot be read while `cwd` remains at the parent workspace root.
-                    if ok && !extra_targets.is_empty() {
-                        let target_dirs =
-                            resolve_scoped_target_dirs(&canon_path, &root, extra_targets);
-                        let mut verified_roots = BTreeSet::new();
-                        verified_roots.insert(root.clone());
+        // When invoked as a PreToolUse hook with tool target paths inside the checked workspace,
+        // verify those subdirectories so newly appeared `.git` repos or unapproved nested
+        // `CLAUDE.md` dirs cannot be read while `cwd` remains at the parent workspace root
+        // (applies regardless of whether the parent passed via local store, org-pins, or org_locked 0-config).
+        if ok
+            && !extra_targets.is_empty()
+            && let Some(root) = checked_root
+        {
+            let mut effective_store = loaded_store.unwrap_or_else(|| ApprovalStore {
+                version: 1,
+                ..Default::default()
+            });
+            let root_key = root.to_string_lossy().to_string();
+            effective_store
+                .repos
+                .entry(root_key)
+                .or_insert_with(|| RepoApproval {
+                    approved_at_unix: 0,
+                    sign_mode: opts.verify,
+                    files: report.files.clone(),
+                    permissions: Default::default(),
+                });
 
-                        for target_dir in target_dirs {
-                            match resolve_approved_root(&target_dir, &store)? {
-                                ApprovedRoot::NotApproved => {}
-                                ApprovedRoot::NestedGitRepo {
-                                    nested_root,
-                                    ancestor,
-                                } => {
-                                    let sub_rep = scan_repo(&nested_root)?;
-                                    let org_outcome = try_org_pins(&nested_root, &sub_rep, opts);
-                                    if !matches!(org_outcome, OrgPinOutcome::Approved { .. }) {
-                                        report = sub_rep;
-                                        ok = false;
-                                        summary = format!(
-                                            "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
-                                            nested_root.display(),
-                                            ancestor.display(),
-                                            nested_root.display()
-                                        );
-                                        append_org_pin_diagnostics(&org_outcome, &mut details);
-                                        break;
-                                    }
+            let target_dirs = resolve_scoped_target_dirs(&canon_path, &root, extra_targets);
+            let mut verified_roots = BTreeSet::new();
+            verified_roots.insert(root.clone());
+
+            for target_dir in target_dirs {
+                match resolve_approved_root(&target_dir, &effective_store)? {
+                    ApprovedRoot::NotApproved => {}
+                    ApprovedRoot::NestedGitRepo {
+                        nested_root,
+                        ancestor,
+                    } => {
+                        let sub_rep = scan_repo(&nested_root)?;
+                        let org_outcome = try_org_pins(&nested_root, &sub_rep, opts);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { .. } => {}
+                            OrgPinOutcome::Drifted {
+                                scope,
+                                version,
+                                changes,
+                            } => {
+                                report = sub_rep;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin in {})",
+                                    changes.len(),
+                                    nested_root.display()
+                                );
+                                details.extend(changes.iter().map(format_file_change));
+                                break;
+                            }
+                            OrgPinOutcome::InvalidManifest(reason) => {
+                                report = sub_rep;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                                break;
+                            }
+                            OrgPinOutcome::NotConfigured
+                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                let sub_gov = cloud_governance_for(&nested_root, opts)?;
+                                if matches!(org_outcome, OrgPinOutcome::ScopeNotPinned { .. })
+                                    && sub_gov.lock_local_approvals
+                                    && is_clean_zero_config_report(&sub_rep)
+                                {
+                                    continue;
                                 }
-                                ApprovedRoot::SubdirHasConfigs {
-                                    subdir,
-                                    ancestor,
-                                    files,
+                                report = sub_rep;
+                                ok = false;
+                                summary = if sub_gov.lock_local_approvals {
+                                    format!(
+                                        "Cloud fleet policy: FAIL (local approvals locked; nested repo {} must be pinned in org-signed gate-pins:v1)",
+                                        nested_root.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "Local approval: FAIL ({} is a nested git repository inside approved {}; run `agent-gate approve {}`)",
+                                        nested_root.display(),
+                                        ancestor.display(),
+                                        nested_root.display()
+                                    )
+                                };
+                                append_org_pin_diagnostics(&org_outcome, &mut details);
+                                break;
+                            }
+                        }
+                    }
+                    ApprovedRoot::SubdirHasConfigs {
+                        subdir,
+                        ancestor,
+                        files,
+                    } => {
+                        let sub_rep = scan_repo(&subdir)?;
+                        let org_outcome = try_org_pins(&subdir, &sub_rep, opts);
+                        match org_outcome {
+                            OrgPinOutcome::Approved { .. } => {}
+                            OrgPinOutcome::Drifted {
+                                scope,
+                                version,
+                                changes,
+                            } => {
+                                report = sub_rep;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin in {})",
+                                    changes.len(),
+                                    subdir.display()
+                                );
+                                details.extend(changes.iter().map(format_file_change));
+                                break;
+                            }
+                            OrgPinOutcome::InvalidManifest(reason) => {
+                                report = sub_rep;
+                                ok = false;
+                                hard_tamper_block = true;
+                                summary = format!(
+                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                );
+                                break;
+                            }
+                            OrgPinOutcome::NotConfigured
+                            | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                report = sub_rep;
+                                ok = false;
+                                summary = format!(
+                                    "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
+                                    subdir.display(),
+                                    ancestor.display(),
+                                    files.join(", "),
+                                    subdir.display()
+                                );
+                                append_org_pin_diagnostics(&org_outcome, &mut details);
+                                break;
+                            }
+                        }
+                    }
+                    ApprovedRoot::Approved {
+                        root: sub_root,
+                        approval: sub_approval,
+                    } => {
+                        if verified_roots.insert(sub_root.clone()) {
+                            let sub_rep = scan_repo(&sub_root)?;
+                            let sub_gov = cloud_governance_for(&sub_root, opts)?;
+                            let org_outcome = try_org_pins(&sub_root, &sub_rep, opts);
+                            match org_outcome {
+                                OrgPinOutcome::Approved { .. } => {}
+                                OrgPinOutcome::Drifted {
+                                    ref scope,
+                                    version,
+                                    ref changes,
                                 } => {
-                                    let sub_rep = scan_repo(&subdir)?;
-                                    let org_outcome = try_org_pins(&subdir, &sub_rep, opts);
-                                    if !matches!(org_outcome, OrgPinOutcome::Approved { .. }) {
-                                        report = sub_rep;
-                                        ok = false;
-                                        summary = format!(
-                                            "Local approval: FAIL (subdir {} inside approved {} contains unapproved agent config(s): {}; run `agent-gate approve {}`)",
-                                            subdir.display(),
-                                            ancestor.display(),
-                                            files.join(", "),
-                                            subdir.display()
-                                        );
-                                        append_org_pin_diagnostics(&org_outcome, &mut details);
-                                        break;
-                                    }
+                                    report = sub_rep;
+                                    ok = false;
+                                    hard_tamper_block = true;
+                                    summary = format!(
+                                        "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin in {}; local approval cannot override)",
+                                        changes.len(),
+                                        sub_root.display()
+                                    );
+                                    details.extend(changes.iter().map(format_file_change));
+                                    break;
                                 }
-                                ApprovedRoot::Approved {
-                                    root: sub_root,
-                                    approval: sub_approval,
-                                } => {
-                                    if verified_roots.insert(sub_root.clone()) {
-                                        let sub_rep = scan_repo(&sub_root)?;
-                                        let sub_gov = cloud_governance_for(&sub_root, opts);
-                                        let org_outcome =
-                                            try_org_pins(&sub_root, &sub_rep, opts);
-                                        match org_outcome {
-                                            OrgPinOutcome::Approved { .. } => {}
-                                            OrgPinOutcome::Drifted {
-                                                ref scope,
-                                                version,
-                                                ref changes,
-                                            } => {
-                                                report = sub_rep;
-                                                ok = false;
-                                                summary = format!(
-                                                    "Org-signed approval (gate-pins:v1, scope {scope}, v{version}): FAIL ({} change(s) from org pin in {}; local approval cannot override)",
-                                                    changes.len(),
-                                                    sub_root.display()
-                                                );
-                                                details.extend(
-                                                    changes.iter().map(format_file_change),
-                                                );
-                                                break;
-                                            }
-                                            OrgPinOutcome::InvalidManifest(ref reason) => {
-                                                report = sub_rep;
-                                                ok = false;
-                                                summary = format!(
-                                                    "Org-signed approval (gate-pins:v1): FAIL ({reason})"
-                                                );
-                                                break;
-                                            }
-                                            OrgPinOutcome::NotConfigured
-                                            | OrgPinOutcome::ScopeNotPinned { .. } => {
-                                                if sub_gov.lock_local_approvals {
-                                                    report = sub_rep;
-                                                    ok = false;
-                                                    summary = format!(
-                                                        "Cloud fleet policy: FAIL (local approvals locked; nested repo {} is not pinned in org-signed gate-pins:v1)",
-                                                        sub_root.display()
-                                                    );
-                                                    append_org_pin_diagnostics(
-                                                        &org_outcome,
-                                                        &mut details,
-                                                    );
-                                                    break;
-                                                }
-                                                let diff =
-                                                    diff_against_approval(&sub_rep, sub_approval);
-                                                if !diff.is_clean() {
-                                                    report = sub_rep;
-                                                    ok = false;
-                                                    summary = format!(
-                                                        "Local approval ({}): FAIL ({} change(s) detected in {})",
-                                                        opts.verify,
-                                                        diff.changes.len(),
-                                                        sub_root.display()
-                                                    );
-                                                    details.extend(
-                                                        diff.changes.iter().map(format_file_change),
-                                                    );
-                                                    append_org_pin_diagnostics(
-                                                        &org_outcome,
-                                                        &mut details,
-                                                    );
-                                                    break;
-                                                }
-                                            }
+                                OrgPinOutcome::InvalidManifest(ref reason) => {
+                                    report = sub_rep;
+                                    ok = false;
+                                    hard_tamper_block = true;
+                                    summary = format!(
+                                        "Org-signed approval (gate-pins:v1): FAIL ({reason})"
+                                    );
+                                    break;
+                                }
+                                OrgPinOutcome::NotConfigured
+                                | OrgPinOutcome::ScopeNotPinned { .. } => {
+                                    if sub_gov.lock_local_approvals {
+                                        if matches!(
+                                            org_outcome,
+                                            OrgPinOutcome::ScopeNotPinned { .. }
+                                        ) && is_clean_zero_config_report(&sub_rep)
+                                        {
+                                            continue;
                                         }
+                                        report = sub_rep;
+                                        ok = false;
+                                        summary = format!(
+                                            "Cloud fleet policy: FAIL (local approvals locked; nested repo {} is not pinned in org-signed gate-pins:v1)",
+                                            sub_root.display()
+                                        );
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                        break;
+                                    }
+                                    let diff = diff_against_approval(&sub_rep, sub_approval);
+                                    if !diff.is_clean() {
+                                        report = sub_rep;
+                                        ok = false;
+                                        summary = format!(
+                                            "Local approval ({}): FAIL ({} change(s) detected in {})",
+                                            opts.verify,
+                                            diff.changes.len(),
+                                            sub_root.display()
+                                        );
+                                        details.extend(diff.changes.iter().map(format_file_change));
+                                        append_org_pin_diagnostics(&org_outcome, &mut details);
+                                        break;
                                     }
                                 }
                             }
@@ -1066,6 +1371,7 @@ fn evaluate_check_with_targets(
     Ok(CheckOutcome {
         report,
         ok,
+        hard_tamper_block,
         header_lines,
         summary,
         details,
@@ -1130,10 +1436,12 @@ fn read_hook_payload() -> Value {
 }
 
 fn extract_hook_repo_path(payload: &Value) -> PathBuf {
-    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
-        && !cwd.is_empty()
-    {
-        return PathBuf::from(cwd);
+    for key in ["cwd", "directory"] {
+        if let Some(cwd) = payload.get(key).and_then(|v| v.as_str())
+            && !cwd.is_empty()
+        {
+            return PathBuf::from(cwd);
+        }
     }
     for key in ["workspacePaths", "workspace_roots"] {
         if let Some(first) = payload
@@ -1177,18 +1485,16 @@ fn append_gate_audit(store_path: &Path, harness: HookHarness, path: &Path, msg: 
 }
 
 fn extract_hook_target_paths(payload: &Value) -> Vec<PathBuf> {
-    let parsed_str_obj: Option<Value>;
-    let tool_args = match payload
+    let raw_candidate = payload
         .get("tool_input")
         .or_else(|| payload.get("toolInput"))
         .or_else(|| payload.get("parameters"))
         .or_else(|| payload.get("arguments"))
-    {
-        Some(Value::Object(_)) => payload
-            .get("tool_input")
-            .or_else(|| payload.get("toolInput"))
-            .or_else(|| payload.get("parameters"))
-            .or_else(|| payload.get("arguments")),
+        .or_else(|| payload.get("args"))
+        .or_else(|| payload.get("input"));
+    let parsed_str_obj: Option<Value>;
+    let tool_args = match raw_candidate {
+        Some(Value::Object(_)) => raw_candidate,
         Some(Value::String(s)) => {
             parsed_str_obj = serde_json::from_str::<Value>(s).ok();
             parsed_str_obj.as_ref().filter(|v| v.is_object())
@@ -1234,6 +1540,7 @@ fn extract_hook_target_paths(payload: &Value) -> Vec<PathBuf> {
         }
     }
 
+    let trusted_home = trusted_os_home_dir().ok();
     let mut out = Vec::new();
     for raw in raw_strings {
         let trimmed = raw.trim();
@@ -1241,7 +1548,7 @@ fn extract_hook_target_paths(payload: &Value) -> Vec<PathBuf> {
             continue;
         }
         let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-            && let Ok(home) = install::home_dir()
+            && let Some(ref home) = trusted_home
         {
             home.join(rest)
         } else {
@@ -1298,63 +1605,73 @@ fn resolve_scoped_target_dirs(
     dirs.into_iter().collect()
 }
 
-fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode {
-    let payload = read_hook_payload();
-    let repo_path = extract_hook_repo_path(&payload);
-    let target_paths = extract_hook_target_paths(&payload);
-    let check_opts = CheckOpts {
-        path: &repo_path,
-        store_path: opts.store_path,
-        org_pins_path: opts.org_pins_path,
-        cloud_config_path: opts.cloud_config_path,
-        org_pubkey: opts.org_pubkey,
-        verify: opts.verify,
-        gpg_signer: opts.gpg_signer,
-        allowed_signers: opts.allowed_signers,
-        principal: opts.principal,
-        policy_feed: opts.policy_feed,
-        min_seq: opts.min_seq,
-        record: false,
-        wallet: None,
-        quiet: true,
-        verbose: false,
-        slab_cfg: opts.slab_cfg,
+/// True when a check failure is a non-tamper repo approval/drift gap that may be downgraded to
+/// an audit log entry under Ed25519-signed `gate_mode: "audit"` (runtime guard tampering,
+/// org-pinned repo/global file drift, and cryptographic manifest signature failures always stay hard-blocked).
+fn is_auditable_repo_drift_outcome(outcome: &CheckOutcome) -> bool {
+    !outcome.hard_tamper_block
+        && !outcome.summary.starts_with("Runtime guard: FAIL")
+        && !outcome.summary.starts_with("Org-signed approval (gate-pins:v1")
+}
+
+fn cloud_audit_mode_for_hook(opts: &CheckOpts<'_>, repo_path: &Path) -> bool {
+    let Some(cfg_path) = opts.cloud_config_path else {
+        return false;
     };
+    evaluate_cloud_enrollment_for_repo(repo_path, cfg_path)
+        .map(|g| g.managed_by_cloud && g.gate_mode == CloudGateMode::Audit)
+        .unwrap_or(false)
+}
 
-    let mut failure_msg: Option<String> =
-        match evaluate_check_with_targets(&check_opts, &target_paths) {
-            Ok(outcome) if outcome.ok => None,
-            Ok(outcome) => {
-                let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
-                if !outcome.details.is_empty() {
-                    msg.push('\n');
-                    msg.push_str(&outcome.details.join("\n"));
-                }
-                Some(msg)
-            }
-            Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
-        };
-
-    if audit && let Some(msg) = failure_msg.take() {
-        append_gate_audit(opts.store_path, harness, &repo_path, &msg);
-    }
-
+fn format_hook_response(
+    harness: HookHarness,
+    payload: &Value,
+    failure_msg: Option<&str>,
+) -> (Option<String>, Option<String>, ExitCode) {
     match harness {
-        HookHarness::Claude => match failure_msg {
-            None => ExitCode::SUCCESS,
-            Some(msg) => {
-                eprintln!("{msg}");
-                ExitCode::from(2)
-            }
+        HookHarness::Claude | HookHarness::Opencode => match failure_msg {
+            None => (None, None, ExitCode::SUCCESS),
+            Some(msg) => (None, Some(msg.to_string()), ExitCode::from(2)),
+        },
+        HookHarness::Codex => match failure_msg {
+            None => (Some("{}".to_string()), None, ExitCode::SUCCESS),
+            Some(msg) => (
+                Some(
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": msg,
+                        }
+                    })
+                    .to_string(),
+                ),
+                Some(msg.to_string()),
+                ExitCode::from(2),
+            ),
+        },
+        HookHarness::Gemini => match failure_msg {
+            None => (Some("{}".to_string()), None, ExitCode::SUCCESS),
+            Some(msg) => (
+                Some(
+                    json!({
+                        "decision": "deny",
+                        "reason": msg,
+                    })
+                    .to_string(),
+                ),
+                Some(msg.to_string()),
+                ExitCode::from(2),
+            ),
         },
         HookHarness::Cursor => match failure_msg {
-            None => {
-                println!("{}", json!({ "permission": "allow", "decision": "allow" }));
-                ExitCode::SUCCESS
-            }
-            Some(msg) => {
-                println!(
-                    "{}",
+            None => (
+                Some(json!({ "permission": "allow", "decision": "allow" }).to_string()),
+                None,
+                ExitCode::SUCCESS,
+            ),
+            Some(msg) => (
+                Some(
                     json!({
                         "permission": "deny",
                         "decision": "deny",
@@ -1362,25 +1679,29 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
                         "user_message": msg,
                         "agent_message": msg,
                     })
-                );
-                ExitCode::from(2)
-            }
+                    .to_string(),
+                ),
+                None,
+                ExitCode::from(2),
+            ),
         },
         HookHarness::Vscode => match failure_msg {
-            None => {
-                println!("{}", json!({ "permissionDecision": "allow" }));
-                ExitCode::SUCCESS
-            }
-            Some(msg) => {
-                println!(
-                    "{}",
+            None => (
+                Some(json!({ "permissionDecision": "allow" }).to_string()),
+                None,
+                ExitCode::SUCCESS,
+            ),
+            Some(msg) => (
+                Some(
                     json!({
                         "permissionDecision": "deny",
                         "permissionDecisionReason": msg
                     })
-                );
-                ExitCode::SUCCESS
-            }
+                    .to_string(),
+                ),
+                None,
+                ExitCode::SUCCESS,
+            ),
         },
         HookHarness::Agy => {
             let event = payload
@@ -1400,10 +1721,123 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
                     "injectSteps": [{ "errorMessage": { "userMessage": msg } }]
                 }),
             };
-            println!("{out}");
-            ExitCode::SUCCESS
+            (Some(out.to_string()), None, ExitCode::SUCCESS)
         }
     }
+}
+
+fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode {
+    let payload = read_hook_payload();
+    let repo_path = extract_hook_repo_path(&payload);
+    let target_paths = extract_hook_target_paths(&payload);
+    let check_opts = CheckOpts {
+        path: &repo_path,
+        store_path: opts.store_path,
+        org_pins_path: opts.org_pins_path,
+        cloud_config_path: opts.cloud_config_path,
+        org_pubkey: opts.org_pubkey,
+        home_override: opts.home_override,
+        verify: opts.verify,
+        gpg_signer: opts.gpg_signer,
+        allowed_signers: opts.allowed_signers,
+        principal: opts.principal,
+        policy_feed: opts.policy_feed,
+        min_seq: opts.min_seq,
+        record: false,
+        wallet: None,
+        quiet: true,
+        verbose: false,
+        slab_cfg: opts.slab_cfg,
+    };
+
+    let mut can_cloud_audit = false;
+    let mut failure_msg: Option<String> =
+        match evaluate_check_with_targets(&check_opts, &target_paths) {
+            Ok(outcome) if outcome.ok => None,
+            Ok(outcome) => {
+                can_cloud_audit = is_auditable_repo_drift_outcome(&outcome)
+                    && cloud_audit_mode_for_hook(&check_opts, &repo_path);
+                let mut msg = format!("agent-gate: BLOCKED — {}", outcome.summary.trim());
+                if !outcome.details.is_empty() {
+                    msg.push('\n');
+                    msg.push_str(&outcome.details.join("\n"));
+                }
+                Some(msg)
+            }
+            Err(e) => Some(format!("agent-gate: BLOCKED — {e:#}")),
+        };
+
+    if (audit || can_cloud_audit)
+        && let Some(msg) = failure_msg.take()
+    {
+        append_gate_audit(opts.store_path, harness, &repo_path, &msg);
+    }
+
+    let (stdout_line, stderr_line, code) =
+        format_hook_response(harness, &payload, failure_msg.as_deref());
+    if let Some(out) = stdout_line {
+        println!("{out}");
+    }
+    if let Some(err) = stderr_line {
+        eprintln!("{err}");
+    }
+    code
+}
+
+fn render_init_shell(
+    verify: SignMode,
+    allowed_signers: Option<&Path>,
+    principal: Option<&str>,
+    commands: &[String],
+) -> Result<String> {
+    let defaults = ["claude", "opencode", "agy"];
+    let targets: Vec<&str> = if commands.is_empty() {
+        defaults.to_vec()
+    } else {
+        commands.iter().map(String::as_str).collect()
+    };
+
+    let mut flags = Vec::new();
+    if verify != SignMode::Gpg || allowed_signers.is_some() || principal.is_some() {
+        flags.push(format!(" --verify {verify}"));
+    }
+    if let Some(signers) = allowed_signers {
+        let resolved = if signers.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(signers))
+                .unwrap_or_else(|_| signers.to_path_buf())
+        } else {
+            signers.to_path_buf()
+        };
+        let s = resolved.to_string_lossy();
+        if s.trim().is_empty() || s.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+            bail!("invalid --allowed-signers path");
+        }
+        flags.push(format!(" --allowed-signers {}", shell_quote_arg(&s)));
+    }
+    if let Some(princ) = principal {
+        let trimmed = princ.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            bail!("invalid --principal value");
+        }
+        flags.push(format!(" --principal {}", shell_quote_arg(trimmed)));
+    }
+    let flags_str = flags.join("");
+
+    let mut lines = vec!["# Add to ~/.bashrc or ~/.zshrc: eval \"$(agent-gate init-shell)\"".to_string()];
+    for name in targets {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!("invalid command name for init-shell: `{name}`");
+        }
+        lines.push(format!(
+            "if command -v {name} >/dev/null 2>&1; then\n  {name}() {{ agent-gate run{flags_str} -- {name} \"$@\"; }}\nfi"
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn main() -> ExitCode {
@@ -1521,7 +1955,7 @@ fn real_main() -> Result<ExitCode> {
                 );
             }
             let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
-            let guard = guards::snapshot(&install::home_dir()?);
+            let guard = guards::snapshot(&trusted_os_home_dir()?);
             if !guard.is_installed() {
                 bail!(
                     "agent-taint is not on PATH; install it before running `agent-gate refresh-guards`"
@@ -1539,9 +1973,9 @@ fn real_main() -> Result<ExitCode> {
             let st = Style::stdout();
             println!("{}", st.section("Refresh Runtime Guards"));
             println!(
-                "  {} Guard pins   agent-taint binary · {} Claude Code hook(s) · {} plugin file(s)",
+                "  {} Guard pins   agent-taint binary · {} hook command(s) · {} plugin file(s)",
                 st.green("✓"),
-                guard.claude_hooks.len(),
+                guard.total_hook_count(),
                 guard.plugin_files.len()
             );
             if !store.allowed_guard_hashes.is_empty() {
@@ -1655,6 +2089,7 @@ fn real_main() -> Result<ExitCode> {
             enforce_cloud_approve_governance(
                 &scanned,
                 force,
+                sign,
                 push,
                 cloud_config_path.as_deref(),
                 org_pins_path.as_deref(),
@@ -1663,10 +2098,27 @@ fn real_main() -> Result<ExitCode> {
 
             let total_high: usize = scanned.iter().map(|(_, r, _)| r.high_count()).sum();
             if total_high > 0 && !force {
+                let any_cloud_force_blocked = cloud_config_path.as_deref().is_some_and(|cfg| {
+                    scanned.iter().any(|(target, r, _)| {
+                        r.high_count() > 0
+                            && evaluate_cloud_enrollment_for_repo(target, cfg)
+                                .map(|g| {
+                                    g.managed_by_cloud
+                                        && g.gate_mode != CloudGateMode::AllowGpgForce
+                                })
+                                .unwrap_or(false)
+                    })
+                });
+                let hint = if any_cloud_force_blocked {
+                    "`--force` is disabled by cloud `gate_mode`; remove the risky config, pin via `agent-gate push --force`, or switch `gate_mode` to `allow_gpg_force` in Policies & Templates on agent-taint-cloud"
+                } else {
+                    "review and pass --force if intentional"
+                };
                 if scanned.len() == 1 {
                     bail!(
-                        "refusing to approve: {} HIGH severity finding(s) detected (review and pass --force if intentional)",
-                        total_high
+                        "refusing to approve: {} HIGH severity finding(s) detected ({})",
+                        total_high,
+                        hint
                     );
                 }
                 let offending: Vec<String> = scanned
@@ -1675,10 +2127,11 @@ fn real_main() -> Result<ExitCode> {
                     .map(|(_, r, _)| format!("{} ({})", r.repo_root, r.high_count()))
                     .collect();
                 bail!(
-                    "refusing to approve: {} HIGH severity finding(s) across {} repo(s): {} (review and pass --force if intentional)",
+                    "refusing to approve: {} HIGH severity finding(s) across {} repo(s): {} ({})",
                     total_high,
                     offending.len(),
-                    offending.join(", ")
+                    offending.join(", "),
+                    hint
                 );
             }
 
@@ -1711,12 +2164,12 @@ fn real_main() -> Result<ExitCode> {
 
             let mut store = store::load_for_update(&store_path, sign, ssh_key.as_deref())?;
             store.version = 1;
-            let guard = guards::snapshot(&install::home_dir()?);
+            let guard = guards::snapshot(&trusted_os_home_dir()?);
             if guard.is_installed() {
                 println!(
-                    "  {} Guard pins   agent-taint binary · {} Claude Code hook(s) · {} plugin file(s)",
+                    "  {} Guard pins   agent-taint binary · {} hook command(s) · {} plugin file(s)",
                     st.green("✓"),
-                    guard.claude_hooks.len(),
+                    guard.total_hook_count(),
                     guard.plugin_files.len()
                 );
                 store.guards = Some(guard);
@@ -1893,6 +2346,7 @@ fn real_main() -> Result<ExitCode> {
                 org_pins_path: org_pins_path.as_deref(),
                 cloud_config_path: cloud_config_path.as_deref(),
                 org_pubkey: org_pubkey.as_deref(),
+                home_override: None,
                 verify,
                 gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
@@ -1925,12 +2379,13 @@ fn real_main() -> Result<ExitCode> {
             verbose,
             command,
         } => {
-            let ok = run_check(&CheckOpts {
+            let check_opts = CheckOpts {
                 path: &path,
                 store_path: &store_path,
                 org_pins_path: org_pins_path.as_deref(),
                 cloud_config_path: cloud_config_path.as_deref(),
                 org_pubkey: org_pubkey.as_deref(),
+                home_override: None,
                 verify,
                 gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
@@ -1942,13 +2397,34 @@ fn real_main() -> Result<ExitCode> {
                 quiet: !verbose,
                 verbose,
                 slab_cfg: &slab_cfg,
-            })?;
-            if !ok {
-                eprintln!(
-                    "\nagent-gate: BLOCKED — refusing to launch `{}`",
-                    command[0]
-                );
-                return Ok(ExitCode::from(1));
+            };
+            let outcome = evaluate_check_with_targets(&check_opts, &[])?;
+            if !outcome.ok {
+                if is_auditable_repo_drift_outcome(&outcome)
+                    && cloud_audit_mode_for_hook(&check_opts, &path)
+                {
+                    eprintln!(
+                        "agent-gate: AUDIT — {} (allowing `{}` under cloud gate_mode=audit)",
+                        outcome.summary.trim(),
+                        command[0]
+                    );
+                } else {
+                    if !check_opts.quiet {
+                        for h in &outcome.header_lines {
+                            println!("{h}");
+                        }
+                        println!("{}", outcome.summary);
+                        for d in &outcome.details {
+                            println!("{d}");
+                        }
+                    }
+                    eprintln!(
+                        "\nagent-gate: BLOCKED — refusing to launch `{}` ({})",
+                        command[0],
+                        outcome.summary.trim()
+                    );
+                    return Ok(ExitCode::from(1));
+                }
             }
             let status = Command::new(&command[0])
                 .args(&command[1..])
@@ -1956,31 +2432,19 @@ fn real_main() -> Result<ExitCode> {
                 .with_context(|| format!("failed to launch `{}`", command[0]))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
-        Cmd::InitShell { verify, commands } => {
-            let defaults = ["claude", "opencode", "agy"];
-            let targets: Vec<&str> = if commands.is_empty() {
-                defaults.to_vec()
-            } else {
-                commands.iter().map(String::as_str).collect()
-            };
-            let verify_flag = if verify == SignMode::Gpg {
-                String::new()
-            } else {
-                format!(" --verify {verify}")
-            };
-            println!("# Add to ~/.bashrc or ~/.zshrc: eval \"$(agent-gate init-shell)\"");
-            for name in targets {
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    bail!("invalid command name for init-shell: `{name}`");
-                }
-                println!(
-                    "if command -v {name} >/dev/null 2>&1; then\n  {name}() {{ agent-gate run{verify_flag} -- {name} \"$@\"; }}\nfi"
-                );
-            }
+        Cmd::InitShell {
+            verify,
+            allowed_signers,
+            principal,
+            commands,
+        } => {
+            let rendered = render_init_shell(
+                verify,
+                allowed_signers.as_deref(),
+                principal.as_deref(),
+                &commands,
+            )?;
+            println!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Hook {
@@ -2000,6 +2464,7 @@ fn real_main() -> Result<ExitCode> {
                 org_pins_path: org_pins_path.as_deref(),
                 cloud_config_path: cloud_config_path.as_deref(),
                 org_pubkey: org_pubkey.as_deref(),
+                home_override: None,
                 verify,
                 gpg_signer: gpg_key.as_deref(),
                 allowed_signers: allowed_signers.as_deref(),
@@ -2016,11 +2481,28 @@ fn real_main() -> Result<ExitCode> {
         )),
         Cmd::Install {
             harness,
+            all,
             verify,
             gpg_key,
+            allowed_signers,
+            principal,
             audit,
         } => {
-            install_harness(harness, verify, gpg_key.as_deref(), audit)?;
+            install_targets(
+                harness,
+                all,
+                InstallOptions {
+                    verify,
+                    gpg_key: gpg_key.as_deref(),
+                    allowed_signers: allowed_signers.as_deref(),
+                    principal: principal.as_deref(),
+                    audit,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Uninstall { harness, all } => {
+            uninstall_targets(harness, all)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Slab { sub } => match sub {
@@ -2107,6 +2589,7 @@ mod tests {
             org_pins_path: None,
             cloud_config_path: None,
             org_pubkey: None,
+            home_override: None,
             verify: SignMode::Unsigned,
             gpg_signer: None,
             allowed_signers: None,
@@ -2205,6 +2688,7 @@ mod tests {
             org_pins_path: Some(&org_pins_path),
             cloud_config_path: Some(&cloud_cfg_path),
             org_pubkey: None,
+            home_override: None,
             verify: SignMode::Unsigned,
             gpg_signer: None,
             allowed_signers: None,
@@ -2434,6 +2918,7 @@ mod tests {
             org_pins_path: None,
             cloud_config_path: None,
             org_pubkey: None,
+            home_override: None,
             verify: SignMode::Unsigned,
             gpg_signer: None,
             allowed_signers: None,
@@ -2585,6 +3070,7 @@ mod tests {
         let force_err = enforce_cloud_approve_governance(
             &scanned_vec,
             true,
+            SignMode::Gpg,
             false,
             Some(&cloud_cfg_path),
             Some(&org_pins_path),
@@ -2599,6 +3085,7 @@ mod tests {
         let override_err = enforce_cloud_approve_governance(
             &scanned_vec,
             false,
+            SignMode::Gpg,
             false,
             Some(&cloud_cfg_path),
             Some(&org_pins_path),
@@ -2637,6 +3124,7 @@ mod tests {
             org_pins_path: Some(&org_pins_path),
             cloud_config_path: Some(&cloud_cfg_path),
             org_pubkey: None,
+            home_override: None,
             verify: SignMode::Unsigned,
             gpg_signer: None,
             allowed_signers: None,
@@ -2687,8 +3175,9 @@ mod tests {
         // Locked developer (`lock_local_policy: true`): unpinned repo is blocked and `approve` is refused!
         fs::write(&fleet_policy_path, r#"{"lock_local_policy":true}"#).unwrap();
         let locked_approve = enforce_cloud_approve_governance(
-            &[(scratch_root.clone(), scratch_scan, None)],
+            &[(scratch_root.clone(), scratch_scan.clone(), None)],
             false,
+            SignMode::Gpg,
             false,
             Some(&cloud_cfg_path),
             Some(&org_pins_path),
@@ -2704,5 +3193,78 @@ mod tests {
         let locked_check = evaluate_check(&scratch_opts).unwrap();
         assert!(!locked_check.ok);
         assert!(locked_check.summary.contains("local approvals locked"));
+
+        // 3. Ed25519-signed `gate_mode: "allow_gpg_force"` allows GPG/SSH `--force` on unpinned repos,
+        //    still refuses `--sign unsigned --force`, and STILL refuses overriding a drifted org pin!
+        let fleet_sig_path = cfg_dir.path().join("fleet-policy.json.sig");
+        let allow_force_pol = serde_json::json!({ "gate_mode": "allow_gpg_force" });
+        let pol_msg = crate::cloud_pins::canonical_fleet_policy_message(
+            "default",
+            7,
+            "2026-12-18T20:05:00Z",
+            &allow_force_pol,
+        )
+        .unwrap();
+        let pol_sig = org_key.sign(pol_msg.as_bytes());
+        fs::write(
+            &fleet_sig_path,
+            serde_json::to_vec(&crate::cloud_pins::SignedFleetPolicyEnvelope {
+                profile: "default".into(),
+                version: 7,
+                updated_at: "2026-12-18T20:05:00Z".into(),
+                policy: allow_force_pol,
+                signature_b64: B64.encode(pol_sig.to_bytes()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // GPG `--force` on unpinned scratch repo succeeds:
+        enforce_cloud_approve_governance(
+            &[(scratch_root.clone(), scratch_scan.clone(), None)],
+            true,
+            SignMode::Gpg,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .expect("GPG --force must succeed under signed allow_gpg_force");
+
+        // Unsigned `--force` MUST still be refused:
+        let unsigned_force = enforce_cloud_approve_governance(
+            &[(scratch_root.clone(), scratch_scan, None)],
+            true,
+            SignMode::Unsigned,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            unsigned_force
+                .to_string()
+                .contains("requires a cryptographic GPG or SSH signature"),
+            "{unsigned_force:#}"
+        );
+
+        // Even with `allow_gpg_force`, overriding a drifted org-pinned repo locally MUST still be refused:
+        let drifted_force = enforce_cloud_approve_governance(
+            &scanned_vec,
+            true,
+            SignMode::Gpg,
+            false,
+            Some(&cloud_cfg_path),
+            Some(&org_pins_path),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            drifted_force
+                .to_string()
+                .contains("local approvals cannot override org pins"),
+            "{drifted_force:#}"
+        );
     }
 }

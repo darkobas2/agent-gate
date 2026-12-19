@@ -241,6 +241,9 @@ fn diff_file_maps(
         }
     }
     for p in prev.keys() {
+        if crate::scanner::is_ignored_config_cache_rel_path(p) {
+            continue;
+        }
         if !current.contains_key(p) {
             changes.push(FileChange::Removed(p.clone()));
         }

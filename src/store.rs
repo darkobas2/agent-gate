@@ -72,16 +72,7 @@ impl DiffResult {
 }
 
 pub fn default_store_path() -> Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("agent-gate").join("approved.json"));
-    }
-    let home = std::env::var("HOME").context("HOME is not set; pass --store explicitly")?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("agent-gate")
-        .join("approved.json"))
+    Ok(crate::cloud_pins::default_gate_dir()?.join("approved.json"))
 }
 
 pub fn sig_path_for(store_path: &Path, mode: SignMode) -> Option<PathBuf> {
@@ -105,10 +96,9 @@ fn gnupg_home() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(dir));
     }
-    std::env::var("HOME")
+    crate::cloud_pins::trusted_os_home_dir()
         .ok()
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".gnupg"))
+        .map(|h| h.join(".gnupg"))
 }
 
 /// A full fingerprint as typed (spaces and a leading `0x` dropped), uppercased.
@@ -449,9 +439,21 @@ pub fn load_verified(
                     sig.display()
                 );
             }
-            let signers = allowed_signers.context(
-                "--allowed-signers <file> is required for --verify ssh (format: '<principal> <ssh-pubkey>')",
-            )?;
+            let fallback_signers;
+            let signers = match allowed_signers {
+                Some(explicit) => explicit,
+                None => {
+                    fallback_signers = ssh_signers_path_for(store_path);
+                    if fallback_signers.exists() {
+                        fallback_signers.as_path()
+                    } else {
+                        bail!(
+                            "no SSH allowed-signers file at {}; pass --allowed-signers <file> (format: '<principal> <ssh-pubkey>') or run `agent-gate approve --sign ssh --ssh-key <key>` first",
+                            fallback_signers.display()
+                        );
+                    }
+                }
+            };
             verify_ssh_signature(
                 &sig,
                 store_path,
@@ -588,6 +590,9 @@ pub fn diff_against_approval(report: &ScanReport, approved: &RepoApproval) -> Di
         }
     }
     for path in approved.files.keys() {
+        if crate::scanner::is_ignored_config_cache_rel_path(path) {
+            continue;
+        }
         if !report.files.contains_key(path) {
             changes.push(FileChange::Removed(path.clone()));
         }

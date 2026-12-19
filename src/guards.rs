@@ -15,8 +15,15 @@ pub struct GuardSnapshot {
     /// BLAKE3 of the `agent-taint` binary found on `PATH`, by its path.
     pub binary: Option<(String, String)>,
     /// agent-taint hook commands in `~/.claude/settings.json`, sorted.
+    #[serde(default)]
     pub claude_hooks: Vec<String>,
-    /// BLAKE3 of agent-taint's plugin files for other harnesses that exist, by path.
+    /// agent-taint hook commands extracted from shared JSON configs (`cursor`, `codex`, `gemini`),
+    /// sorted per harness so co-installing or updating `agent-gate` in those files never triggers
+    /// a false-positive guard lockout.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_hooks: BTreeMap<String, Vec<String>>,
+    /// BLAKE3 of dedicated agent-taint-owned plugin files that exist, by path.
+    #[serde(default)]
     pub plugin_files: BTreeMap<String, String>,
 }
 
@@ -24,6 +31,11 @@ impl GuardSnapshot {
     /// Whether agent-taint is installed at all (only then is a snapshot recorded).
     pub fn is_installed(&self) -> bool {
         self.binary.is_some()
+    }
+
+    /// Total number of extracted `agent-taint` hook commands across shared harness configs.
+    pub fn total_hook_count(&self) -> usize {
+        self.claude_hooks.len() + self.shared_hooks.values().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -39,8 +51,14 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn claude_hook_commands(settings: &Path) -> Vec<String> {
-    let Some(doc) = fs::read(settings)
+fn is_taint_hook_command(cmd: &str) -> bool {
+    cmd.contains("agent-taint") && cmd.contains(" hook ")
+}
+
+/// Extract `agent-taint` hook command strings from a shared JSON config file
+/// (`~/.claude/settings.json`, `~/.cursor/hooks.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`).
+fn extract_shared_taint_hooks(config_path: &Path) -> Vec<String> {
+    let Some(doc) = fs::read(config_path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     else {
@@ -50,15 +68,23 @@ fn claude_hook_commands(settings: &Path) -> Vec<String> {
     if let Some(hooks) = doc.get("hooks").and_then(Value::as_object) {
         for (event, entries) in hooks {
             for entry in entries.as_array().into_iter().flatten() {
-                for h in entry
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+                // Claude / Codex / Gemini format: `hooks.<Event>[*].hooks[*].command`
+                if let Some(sub_hooks) = entry.get("hooks").and_then(Value::as_array) {
+                    for h in sub_hooks {
+                        if let Some(c) = h.get("command").and_then(Value::as_str)
+                            && is_taint_hook_command(c)
+                        {
+                            out.push(format!("{event}: {c}"));
+                        }
+                    }
+                }
+                // Cursor format: `hooks.<event>[*].command` (+ optional `failClosed`)
+                if let Some(c) = entry.get("command").and_then(Value::as_str)
+                    && is_taint_hook_command(c)
                 {
-                    if let Some(c) = h.get("command").and_then(Value::as_str)
-                        && c.contains("agent-taint hook")
-                    {
+                    if entry.get("failClosed").and_then(Value::as_bool) == Some(true) {
+                        out.push(format!("{event} (failClosed): {c}"));
+                    } else {
                         out.push(format!("{event}: {c}"));
                     }
                 }
@@ -66,18 +92,40 @@ fn claude_hook_commands(settings: &Path) -> Vec<String> {
         }
     }
     out.sort();
+    out.dedup();
     out
+}
+
+fn is_legacy_shared_config_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.ends_with("/.cursor/hooks.json")
+        || norm.ends_with("/.codex/hooks.json")
+        || norm.ends_with("/.gemini/settings.json")
+        || norm.ends_with("/.claude/settings.json")
 }
 
 /// The guard as it is now, under `home`.
 pub fn snapshot(home: &Path) -> GuardSnapshot {
     let binary =
         find_on_path(GUARD_BIN).and_then(|p| hash_file(&p).map(|h| (p.display().to_string(), h)));
-    let claude_hooks = claude_hook_commands(&home.join(".claude").join("settings.json"));
+    let claude_hooks = extract_shared_taint_hooks(&home.join(".claude").join("settings.json"));
+
+    let mut shared_hooks = BTreeMap::new();
+    for (harness, rel) in [
+        ("cursor", Path::new(".cursor").join("hooks.json")),
+        ("codex", Path::new(".codex").join("hooks.json")),
+        ("gemini", Path::new(".gemini").join("settings.json")),
+    ] {
+        let cmds = extract_shared_taint_hooks(&home.join(rel));
+        if !cmds.is_empty() {
+            shared_hooks.insert(harness.to_string(), cmds);
+        }
+    }
+
+    // Only dedicated `agent-taint`-owned files are hashed whole-file.
     let plugin_files = [
         home.join(".gemini/config/plugins/agent-taint/hooks.json"),
         home.join(".config/opencode/plugins/agent-taint.ts"),
-        home.join(".cursor/hooks.json"),
         home.join(".copilot/hooks/agent-taint.json"),
     ]
     .into_iter()
@@ -86,6 +134,7 @@ pub fn snapshot(home: &Path) -> GuardSnapshot {
     GuardSnapshot {
         binary,
         claude_hooks,
+        shared_hooks,
         plugin_files,
     }
 }
@@ -121,7 +170,33 @@ pub fn diff_with_allowlist(
             out.push(format!("Claude Code hook removed or changed: {h}"));
         }
     }
+    for (harness, cmds) in &approved.shared_hooks {
+        let now_cmds = now
+            .shared_hooks
+            .get(harness)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for c in cmds {
+            if !now_cmds.contains(c) {
+                out.push(format!("{harness} hook removed or changed: {c}"));
+            }
+        }
+    }
     for (p, h) in &approved.plugin_files {
+        if is_legacy_shared_config_path(p) {
+            // Backward compatibility for stores written before `.cursor/hooks.json` moved to
+            // `shared_hooks`: allow benign `agent-gate` co-install mutations as long as the file
+            // still exists and retains at least one valid `agent-taint` hook (or matches `h`).
+            let p_path = Path::new(p);
+            if !p_path.exists() {
+                out.push(format!("plugin file removed: {p}"));
+            } else if hash_file(p_path).as_ref() != Some(h)
+                && extract_shared_taint_hooks(p_path).is_empty()
+            {
+                out.push(format!("plugin file changed: {p}"));
+            }
+            continue;
+        }
         match now.plugin_files.get(p) {
             None => out.push(format!("plugin file removed: {p}")),
             Some(nh) if nh != h => out.push(format!("plugin file changed: {p}")),
@@ -165,35 +240,89 @@ mod tests {
     }
 
     #[test]
-    fn pins_cursor_and_vscode_hook_files_and_detects_tamper() {
+    fn pins_shared_cursor_codex_gemini_commands_without_locking_out_gate_coinstall_and_hashes_vscode_plugin() {
         let dir = tempfile::tempdir().expect("tmp");
         let home = dir.path();
         fs::create_dir_all(home.join(".cursor")).expect("mkdir");
+        fs::create_dir_all(home.join(".codex")).expect("mkdir");
+        fs::create_dir_all(home.join(".gemini")).expect("mkdir");
         fs::create_dir_all(home.join(".copilot/hooks")).expect("mkdir");
+
         let cursor_hooks = home.join(".cursor/hooks.json");
+        let codex_hooks = home.join(".codex/hooks.json");
+        let gemini_settings = home.join(".gemini/settings.json");
         let vscode_hooks = home.join(".copilot/hooks/agent-taint.json");
-        fs::write(&cursor_hooks, r#"{"hooks":{}}"#).expect("write");
+
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":true}],"postToolUse":[{"command":"agent-taint hook cursor post"}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &codex_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/agent-taint hook codex pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &gemini_settings,
+            r#"{"hooks":{"BeforeTool":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook gemini pre"}]}]}}"#,
+        )
+        .expect("write");
         fs::write(&vscode_hooks, r#"{"hooks":{}}"#).expect("write");
 
         let approved = snapshot(home);
         assert!(
-            approved
+            !approved
                 .plugin_files
-                .contains_key(&cursor_hooks.display().to_string())
+                .contains_key(&cursor_hooks.display().to_string()),
+            "shared ~/.cursor/hooks.json must not be whole-file hashed in plugin_files"
         );
+        assert_eq!(approved.shared_hooks["cursor"].len(), 2);
+        assert_eq!(approved.shared_hooks["codex"].len(), 1);
+        assert_eq!(approved.shared_hooks["gemini"].len(), 1);
         assert!(
             approved
                 .plugin_files
                 .contains_key(&vscode_hooks.display().to_string())
         );
 
-        fs::write(&cursor_hooks, r#"{"hooks":{"tampered":true}}"#).expect("write");
+        // Co-installing or updating agent-gate in shared JSON files must NOT trigger a guard diff!
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":true},{"command":"/usr/local/bin/agent-gate hook cursor --verify gpg","failClosed":true}],"postToolUse":[{"command":"agent-taint hook cursor post"}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &codex_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/agent-taint hook codex pre"},{"type":"command","command":"/usr/local/bin/agent-gate hook codex --verify gpg"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &gemini_settings,
+            r#"{"theme":"Dark","hooks":{"BeforeTool":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook gemini pre"},{"type":"command","command":"agent-gate hook gemini --verify gpg"}]}]}}"#,
+        )
+        .expect("write");
+        assert!(
+            diff(&approved, &snapshot(home)).is_empty(),
+            "co-installing agent-gate in shared configs must not cause false-positive lockout"
+        );
+
+        // Removing or weakening agent-taint hooks in shared configs MUST still be detected!
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":false}],"postToolUse":[{"command":"agent-taint hook cursor post"}]}}"#,
+        )
+        .expect("write");
+        fs::write(&codex_hooks, r#"{"hooks":{}}"#).expect("write");
+        fs::write(&gemini_settings, r#"{"hooks":{}}"#).expect("write");
         fs::remove_file(&vscode_hooks).expect("rm");
 
         let now = snapshot(home);
         let diffs = diff(&approved, &now);
-        assert_eq!(diffs.len(), 2);
-        assert!(diffs.iter().any(|d| d.contains("plugin file changed")));
+        assert_eq!(diffs.len(), 4, "unexpected diffs: {diffs:?}");
+        assert!(diffs.iter().any(|d| d.contains("cursor hook removed or changed")));
+        assert!(diffs.iter().any(|d| d.contains("codex hook removed or changed")));
+        assert!(diffs.iter().any(|d| d.contains("gemini hook removed or changed")));
         assert!(diffs.iter().any(|d| d.contains("plugin file removed")));
     }
 
