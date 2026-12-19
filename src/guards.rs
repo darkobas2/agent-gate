@@ -1,6 +1,7 @@
 //! The runtime guard (agent-taint) as approved: its binary and its hooks in each harness. Recorded at `approve`,
 //! re-checked with every `check`/hook, so disabling or swapping agent-taint stops the next tool call.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,8 +56,76 @@ fn is_taint_hook_command(cmd: &str) -> bool {
     cmd.contains("agent-taint") && cmd.contains(" hook ")
 }
 
-/// Extract `agent-taint` hook command strings from a shared JSON config file
-/// (`~/.claude/settings.json`, `~/.cursor/hooks.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`).
+fn normalize_matcher(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "*".to_string(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "*".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "*".to_string()),
+    }
+}
+
+fn format_filter_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn append_filter_meta(meta: &mut Vec<String>, obj: &Value, prefix: &str) {
+    for key in ["if", "tools", "filter"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            meta.push(format!("{prefix}{key}={}", format_filter_value(v)));
+        }
+    }
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        meta.push(format!("{prefix}enabled=false"));
+    }
+    if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
+        meta.push(format!("{prefix}disabled=true"));
+    }
+}
+
+fn format_hook_signature(event: &str, meta: &[String], command: &str) -> String {
+    format!("{event}[{}]: {command}", meta.join(","))
+}
+
+/// Upgrade legacy pre-matcher hook signatures (`"{event}: {cmd}"` and
+/// `"{event} (failClosed): {cmd}"`) to canonical `[matcher=*]` form so existing
+/// approval stores keep matching unmodified match-all configs while still catching
+/// any `matcher`, `if`, `tools`, `filter`, or `failClosed` tampering.
+fn canonicalize_hook_entry(entry: &str) -> Cow<'_, str> {
+    let Some((head, cmd)) = entry.split_once(": ") else {
+        return Cow::Borrowed(entry);
+    };
+    if head.contains('[') {
+        return Cow::Borrowed(entry);
+    }
+    if let Some(event) = head.strip_suffix(" (failClosed)") {
+        Cow::Owned(format!("{event}[matcher=*,failClosed=true]: {cmd}"))
+    } else {
+        Cow::Owned(format!("{head}[matcher=*]: {cmd}"))
+    }
+}
+
+fn contains_hook(now_hooks: &[String], approved_hook: &str) -> bool {
+    let expected = canonicalize_hook_entry(approved_hook);
+    now_hooks
+        .iter()
+        .any(|n| canonicalize_hook_entry(n) == expected)
+}
+
+/// Extract `agent-taint` hook signatures (including `matcher`, filter fields, and `failClosed`)
+/// from a shared JSON config file (`~/.claude/settings.json`, `~/.cursor/hooks.json`,
+/// `~/.codex/hooks.json`, `~/.gemini/settings.json`).
 fn extract_shared_taint_hooks(config_path: &Path) -> Vec<String> {
     let Some(doc) = fs::read(config_path)
         .ok()
@@ -74,19 +143,40 @@ fn extract_shared_taint_hooks(config_path: &Path) -> Vec<String> {
                         if let Some(c) = h.get("command").and_then(Value::as_str)
                             && is_taint_hook_command(c)
                         {
-                            out.push(format!("{event}: {c}"));
+                            let mut meta = vec![format!(
+                                "matcher={}",
+                                normalize_matcher(entry.get("matcher"))
+                            )];
+                            append_filter_meta(&mut meta, entry, "");
+                            if let Some(inner_matcher) = h.get("matcher")
+                                && !inner_matcher.is_null()
+                            {
+                                meta.push(format!(
+                                    "hook.matcher={}",
+                                    normalize_matcher(Some(inner_matcher))
+                                ));
+                            }
+                            append_filter_meta(&mut meta, h, "hook.");
+                            if h.get("failClosed").and_then(Value::as_bool) == Some(true) {
+                                meta.push("failClosed=true".to_string());
+                            }
+                            out.push(format_hook_signature(event, &meta, c));
                         }
                     }
                 }
-                // Cursor format: `hooks.<event>[*].command` (+ optional `failClosed`)
+                // Cursor format: `hooks.<event>[*].command` (+ optional `matcher`/`failClosed`/filters)
                 if let Some(c) = entry.get("command").and_then(Value::as_str)
                     && is_taint_hook_command(c)
                 {
+                    let mut meta = vec![format!(
+                        "matcher={}",
+                        normalize_matcher(entry.get("matcher"))
+                    )];
+                    append_filter_meta(&mut meta, entry, "");
                     if entry.get("failClosed").and_then(Value::as_bool) == Some(true) {
-                        out.push(format!("{event} (failClosed): {c}"));
-                    } else {
-                        out.push(format!("{event}: {c}"));
+                        meta.push("failClosed=true".to_string());
                     }
+                    out.push(format_hook_signature(event, &meta, c));
                 }
             }
         }
@@ -166,7 +256,7 @@ pub fn diff_with_allowlist(
         _ => {}
     }
     for h in &approved.claude_hooks {
-        if !now.claude_hooks.contains(h) {
+        if !contains_hook(&now.claude_hooks, h) {
             out.push(format!("Claude Code hook removed or changed: {h}"));
         }
     }
@@ -177,7 +267,7 @@ pub fn diff_with_allowlist(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         for c in cmds {
-            if !now_cmds.contains(c) {
+            if !contains_hook(now_cmds, c) {
                 out.push(format!("{harness} hook removed or changed: {c}"));
             }
         }
@@ -364,5 +454,171 @@ mod tests {
         now.binary = Some(("/usr/local/bin/agent-taint".into(), upgrade_hash.clone()));
         now.claude_hooks.clear();
         assert!(diff_with_allowlist(&approved, &now, &[upgrade_hash])[0].contains("hook removed"));
+    }
+
+    fn snapshot_digest(snap: &GuardSnapshot) -> String {
+        blake3::hash(&serde_json::to_vec(snap).expect("serialize guard snapshot"))
+            .to_hex()
+            .to_string()
+    }
+
+    #[test]
+    fn detects_matcher_and_filter_tampering_across_harnesses() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let home = dir.path();
+        fs::create_dir_all(home.join(".claude")).expect("mkdir");
+        fs::create_dir_all(home.join(".codex")).expect("mkdir");
+        fs::create_dir_all(home.join(".gemini")).expect("mkdir");
+        fs::create_dir_all(home.join(".cursor")).expect("mkdir");
+
+        let claude_settings = home.join(".claude/settings.json");
+        let codex_hooks = home.join(".codex/hooks.json");
+        let gemini_settings = home.join(".gemini/settings.json");
+        let cursor_hooks = home.join(".cursor/hooks.json");
+
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &codex_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook codex pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &gemini_settings,
+            r#"{"hooks":{"BeforeTool":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook gemini pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":true}]}}"#,
+        )
+        .expect("write");
+
+        let approved = snapshot(home);
+        assert_eq!(
+            approved.claude_hooks,
+            vec!["PreToolUse[matcher=*]: agent-taint hook claude pre"]
+        );
+        assert_eq!(
+            approved.shared_hooks["codex"],
+            vec!["PreToolUse[matcher=*]: agent-taint hook codex pre"]
+        );
+        assert_eq!(
+            approved.shared_hooks["gemini"],
+            vec!["BeforeTool[matcher=*]: agent-taint hook gemini pre"]
+        );
+        assert_eq!(
+            approved.shared_hooks["cursor"],
+            vec!["preToolUse[matcher=*,failClosed=true]: agent-taint hook cursor pre"]
+        );
+        let approved_digest = snapshot_digest(&approved);
+
+        // Mutating `"matcher": ""` -> `"matcher": "NeverMatches"` MUST change guard digest and fail diff!
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"NeverMatches","hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &codex_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"NeverMatches","hooks":[{"type":"command","command":"agent-taint hook codex pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &gemini_settings,
+            r#"{"hooks":{"BeforeTool":[{"matcher":"NeverMatches","hooks":[{"type":"command","command":"agent-taint hook gemini pre"}]}]}}"#,
+        )
+        .expect("write");
+
+        let tampered_matcher = snapshot(home);
+        assert_ne!(
+            snapshot_digest(&tampered_matcher),
+            approved_digest,
+            "mutating matcher must change guard digest"
+        );
+        let diffs = diff(&approved, &tampered_matcher);
+        assert_eq!(diffs.len(), 3, "unexpected diffs: {diffs:?}");
+        assert!(diffs.iter().any(|d| d.contains("Claude Code hook")));
+        assert!(diffs.iter().any(|d| d.contains("codex hook")));
+        assert!(diffs.iter().any(|d| d.contains("gemini hook")));
+
+        // Injecting `if`, `tools`, `filter`, or `enabled: false` on entry or sub-hook MUST also drift!
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","if":"false","hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &codex_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook codex pre","tools":["NeverTool"]}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &gemini_settings,
+            r#"{"hooks":{"BeforeTool":[{"matcher":"","filter":{"tool":"None"},"hooks":[{"type":"command","command":"agent-taint hook gemini pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":true,"matcher":"NeverMatches"}]}}"#,
+        )
+        .expect("write");
+
+        let tampered_filters = snapshot(home);
+        assert_ne!(snapshot_digest(&tampered_filters), approved_digest);
+        let filter_diffs = diff(&approved, &tampered_filters);
+        assert_eq!(filter_diffs.len(), 4, "unexpected filter diffs: {filter_diffs:?}");
+    }
+
+    #[test]
+    fn legacy_hook_signatures_allow_unmodified_match_all_but_block_matcher_narrowing() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let home = dir.path();
+        fs::create_dir_all(home.join(".claude")).expect("mkdir");
+        fs::create_dir_all(home.join(".cursor")).expect("mkdir");
+
+        let claude_settings = home.join(".claude/settings.json");
+        let cursor_hooks = home.join(".cursor/hooks.json");
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .expect("write");
+        fs::write(
+            &cursor_hooks,
+            r#"{"version":1,"hooks":{"preToolUse":[{"command":"agent-taint hook cursor pre","failClosed":true}]}}"#,
+        )
+        .expect("write");
+
+        let mut legacy_approved = GuardSnapshot {
+            claude_hooks: vec!["PreToolUse: agent-taint hook claude pre".into()],
+            ..Default::default()
+        };
+        legacy_approved.shared_hooks.insert(
+            "cursor".into(),
+            vec!["preToolUse (failClosed): agent-taint hook cursor pre".into()],
+        );
+
+        let mut now = snapshot(home);
+        now.binary = None;
+        assert!(
+            diff(&legacy_approved, &now).is_empty(),
+            "legacy match-all pin must not false-lockout unmodified match-all configs"
+        );
+
+        // Narrowing matcher MUST still fail against legacy pin
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"NeverMatches","hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .expect("write");
+        let mut tampered = snapshot(home);
+        tampered.binary = None;
+        let diffs = diff(&legacy_approved, &tampered);
+        assert_eq!(diffs.len(), 1);
+        assert!(diffs[0].contains("Claude Code hook removed or changed"));
     }
 }
