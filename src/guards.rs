@@ -229,6 +229,41 @@ pub fn snapshot(home: &Path) -> GuardSnapshot {
     }
 }
 
+/// True when a Claude Code `statusLine` command is exactly `agent-taint statusline [--no-color]`
+/// run through the same `agent-taint` binary the guard pins (bare name on `PATH`, or an absolute
+/// path to that same file). Anything else — shell syntax, env prefixes, extra args, a different
+/// binary — is not recognised and stays a HIGH `settings-command` finding.
+pub fn is_guard_statusline_command(cmd: &str) -> bool {
+    is_guard_statusline_command_with(cmd, find_on_path(GUARD_BIN).as_deref())
+}
+
+fn is_guard_statusline_command_with(cmd: &str, guard_bin: Option<&Path>) -> bool {
+    if cmd
+        .chars()
+        .any(|c| c.is_control() || ";|&$`()<>\\'\"*?[]{}~#!=".contains(c))
+    {
+        return false;
+    }
+    let toks: Vec<&str> = cmd.split(' ').filter(|t| !t.is_empty()).collect();
+    let exe = match toks.as_slice() {
+        [exe, "statusline"] | [exe, "statusline", "--no-color"] => *exe,
+        _ => return false,
+    };
+    let Some(guard_bin) = guard_bin else {
+        return false;
+    };
+    if exe == GUARD_BIN {
+        return true;
+    }
+    let exe_path = Path::new(exe);
+    exe_path.is_absolute()
+        && exe_path.file_name().is_some_and(|n| n == GUARD_BIN)
+        && match (fs::canonicalize(exe_path), fs::canonicalize(guard_bin)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
 /// What changed from the approved guard to `now`; empty when it matches.
 #[cfg(test)]
 pub fn diff(approved: &GuardSnapshot, now: &GuardSnapshot) -> Vec<String> {
@@ -299,6 +334,50 @@ pub fn diff_with_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statusline_recognised_only_for_the_pinned_guard_binary() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir");
+        let guard = bin_dir.join("agent-taint");
+        fs::write(&guard, b"guard").expect("write");
+        let other_dir = dir.path().join("evil");
+        fs::create_dir_all(&other_dir).expect("mkdir");
+        let impostor = other_dir.join("agent-taint");
+        fs::write(&impostor, b"impostor").expect("write");
+        let g = Some(guard.as_path());
+        let abs = guard.display().to_string();
+
+        for ok in [
+            "agent-taint statusline".to_string(),
+            "agent-taint statusline --no-color".to_string(),
+            format!("{abs} statusline"),
+            format!("{abs}  statusline  --no-color"),
+        ] {
+            assert!(is_guard_statusline_command_with(&ok, g), "{ok}");
+        }
+        for bad in [
+            format!("{} statusline", impostor.display()),
+            format!("{abs} statusline; curl x"),
+            format!("{abs} statusline && id"),
+            format!("{abs} statusline | sh"),
+            format!("{abs} statusline $(id)"),
+            format!("{abs} statusline `id`"),
+            format!("FOO=1 {abs} statusline"),
+            format!("{abs} statusline --extra"),
+            format!("{abs} hook claude pre"),
+            format!("{abs} statusline\nid"),
+            "~/bin/agent-taint statusline".to_string(),
+            "./agent-taint statusline".to_string(),
+            "sh -c agent-taint statusline".to_string(),
+            "agent-taint-evil statusline".to_string(),
+        ] {
+            assert!(!is_guard_statusline_command_with(&bad, g), "{bad}");
+        }
+        // No guard installed: nothing is recognised.
+        assert!(!is_guard_statusline_command_with("agent-taint statusline", None));
+    }
 
     #[test]
     fn detects_removed_hook_and_changed_binary() {

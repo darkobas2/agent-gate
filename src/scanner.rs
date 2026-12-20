@@ -1364,6 +1364,20 @@ fn inspect_settings_json(
         if let Some(v) = obj.get(*key)
             && !v.is_null()
         {
+            if *key == "statusLine"
+                && v.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::guards::is_guard_statusline_command)
+            {
+                findings.push(Finding {
+                    severity: Severity::Info,
+                    file: rel.to_string(),
+                    rule: "settings-command-guard".into(),
+                    message: "statusLine runs the pinned agent-taint binary (`agent-taint statusline`)"
+                        .into(),
+                });
+                continue;
+            }
             findings.push(Finding {
                 severity: Severity::High,
                 file: rel.to_string(),
