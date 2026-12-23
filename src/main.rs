@@ -84,6 +84,24 @@ enum Cmd {
         #[arg(long, short = 'v')]
         verbose: bool,
     },
+    /// Synthesize narrow `permissions:` manifests for repository skills & instruction files from static profiles + `audit.jsonl`
+    SuggestPermissions {
+        /// Repository path (default: current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional path to `agent-taint` `audit.jsonl` (default: `~/.cache/agent-taint/audit.jsonl`)
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// Filter suggestions to a single skill name
+        #[arg(long)]
+        skill: Option<String>,
+        /// Write/merge suggested `permissions:` blocks directly into existing skill/instruction Markdown files
+        #[arg(long)]
+        apply: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove stale/deleted repository & worktree paths from the approval store and re-sign it
     Prune {
         /// How to re-sign the local approval store (default: gpg)
@@ -1784,6 +1802,738 @@ fn run_hook(harness: HookHarness, opts: &CheckOpts<'_>, audit: bool) -> ExitCode
     code
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct AuditLogEntry {
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    mcp_server: Option<String>,
+    #[serde(default)]
+    target_host: Option<String>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    skill: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SuggestedFileManifest {
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill: Option<String>,
+    scope: permissions::GrantScope,
+    file_exists: bool,
+    already_declared: bool,
+    applied: bool,
+    audit_events: usize,
+    permissions: permissions::DeclaredPermissions,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<String>,
+    yaml: String,
+}
+
+#[derive(Default)]
+struct PermCandidateBucket {
+    audit_events: usize,
+    tools: BTreeSet<String>,
+    destinations: BTreeSet<String>,
+    mcps: BTreeSet<String>,
+    gh_api: BTreeSet<String>,
+    skipped: BTreeSet<String>,
+}
+
+impl PermCandidateBucket {
+    fn seed_existing(&mut self, existing: Option<&permissions::DeclaredPermissions>) {
+        let Some(p) = existing else {
+            return;
+        };
+        self.tools.extend(p.tools.iter().cloned());
+        self.destinations.extend(p.destinations.iter().cloned());
+        self.mcps.extend(p.mcps.iter().cloned());
+        self.gh_api.extend(p.gh_api.iter().cloned());
+    }
+
+    fn add_tool(&mut self, raw: &str) {
+        if is_mutating_or_ask_tool_prefix(raw) {
+            self.skipped.insert(format!(
+                "tool `{raw}`: mutating/high-impact command excluded from auto-allow manifest"
+            ));
+            return;
+        }
+        match permissions::validate_tool_command_entry(raw) {
+            Ok(v) => {
+                self.tools.insert(v);
+            }
+            Err(why) => {
+                self.skipped.insert(format!("tool `{raw}`: {why}"));
+            }
+        }
+    }
+
+    fn add_destination(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let host_check = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            host_check.as_str(),
+            "localhost"
+                | "127.0.0.1"
+                | "::1"
+                | "[::1]"
+                | "example.com"
+                | "example.org"
+                | "example.net"
+        ) {
+            return;
+        }
+        match permissions::validate_destination_entry(trimmed) {
+            Ok(v) => {
+                self.destinations.insert(v);
+            }
+            Err(why) => {
+                self.skipped
+                    .insert(format!("destination `{trimmed}`: {why}"));
+            }
+        }
+    }
+
+    fn add_mcp(&mut self, raw: &str) {
+        match permissions::validate_mcp_entry(raw) {
+            Ok(v) => {
+                self.mcps.insert(v);
+            }
+            Err(why) => {
+                self.skipped.insert(format!("mcp `{raw}`: {why}"));
+            }
+        }
+    }
+
+    fn add_gh_api(&mut self, raw: &str) {
+        match permissions::validate_gh_api_entry(raw) {
+            Ok(v) => {
+                self.gh_api.insert(v);
+            }
+            Err(why) => {
+                self.skipped.insert(format!("gh_api `{raw}`: {why}"));
+            }
+        }
+    }
+}
+
+fn is_mutating_or_ask_tool_prefix(cmd: &str) -> bool {
+    let lower = cmd.trim().to_ascii_lowercase();
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "git push",
+        "git reset --hard",
+        "git clean -f",
+        "gh pr create",
+        "gh pr merge",
+        "gh issue create",
+        "gh release create",
+        "kubectl apply",
+        "kubectl delete",
+        "kubectl patch",
+        "kubectl edit",
+        "kubectl scale",
+        "kubectl rollout",
+        "helm install",
+        "helm upgrade",
+        "helm uninstall",
+        "helm delete",
+        "terraform apply",
+        "terraform destroy",
+        "ansible-playbook",
+        "npm publish",
+        "npm install",
+        "npm i",
+        "npm add",
+        "pnpm add",
+        "yarn add",
+        "bun add",
+        "pip install",
+        "pip3 install",
+        "cargo publish",
+        "cargo install",
+    ];
+    if EXCLUDED_PREFIXES
+        .iter()
+        .any(|p| lower == *p || lower.starts_with(&format!("{p} ")))
+    {
+        return true;
+    }
+    matches!(
+        lower.split_whitespace().next().unwrap_or(""),
+        "rm" | "mv"
+            | "chmod"
+            | "chown"
+            | "dd"
+            | "shred"
+            | "truncate"
+            | "kill"
+            | "pkill"
+            | "mkfs"
+            | "shutdown"
+            | "reboot"
+    )
+}
+
+fn narrow_url_to_destination_candidate(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let clean = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches([')', ']', '>', ',', ';', '.', '\'', '"', '`', '/']);
+    if clean.is_empty() || clean.contains('@') {
+        return None;
+    }
+    let (host_port, subpath) = match clean.split_once('/') {
+        Some((hp, p)) => (hp, Some(p)),
+        None => (clean, None),
+    };
+    let host_only = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !host_only.contains('.') || host_only.starts_with('.') {
+        return None;
+    }
+    let is_multi_tenant = matches!(
+        host_only.as_str(),
+        "raw.githubusercontent.com"
+            | "github.com"
+            | "gitlab.com"
+            | "bitbucket.org"
+            | "gist.githubusercontent.com"
+            | "api.github.com"
+            | "s3.amazonaws.com"
+            | "storage.googleapis.com"
+            | "cdn.jsdelivr.net"
+            | "unpkg.com"
+    );
+    if !is_multi_tenant {
+        return Some(host_port.to_ascii_lowercase());
+    }
+    let segs: Vec<&str> = subpath?
+        .split('/')
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains(['<', '>', '{', '}', '$', '*'])
+        })
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    if host_only == "api.github.com" {
+        if matches!(segs[0], "repos" | "orgs" | "users") && segs.len() >= 2 {
+            return Some(format!(
+                "{}/{}/{}",
+                host_port.to_ascii_lowercase(),
+                segs[0],
+                segs[1]
+            ));
+        }
+        return None;
+    }
+    if segs[0].starts_with('@') && segs.len() >= 2 {
+        return Some(format!(
+            "{}/{}/{}",
+            host_port.to_ascii_lowercase(),
+            segs[0],
+            segs[1]
+        ));
+    }
+    Some(format!("{}/{}", host_port.to_ascii_lowercase(), segs[0]))
+}
+
+fn extract_static_skill_candidates(
+    markdown: &str,
+    profile: &scanner::SkillProfile,
+    bucket: &mut PermCandidateBucket,
+) {
+    let lower = markdown.to_ascii_lowercase();
+    const SAFE_TWO_WORD_CLIS: &[&str] = &[
+        "kubectl get",
+        "kubectl logs",
+        "kubectl describe",
+        "kubectl top",
+        "kubectl explain",
+        "helm list",
+        "helm status",
+        "helm get",
+        "helm history",
+        "docker ps",
+        "docker logs",
+        "podman ps",
+        "podman logs",
+    ];
+    for pat in SAFE_TWO_WORD_CLIS {
+        if lower.contains(pat) {
+            bucket.add_tool(pat);
+        }
+    }
+    for cli in &profile.clis {
+        if matches!(cli.as_str(), "gdg" | "psql") {
+            bucket.add_tool(cli);
+        }
+    }
+
+    // Extract explicit `mcp__<server>__<tool>` references from frontmatter `tools:` or body prose.
+    for raw_tok in markdown.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '`' | '\'' | '"' | '(' | ')' | '[' | ']')
+    }) {
+        if let Some(rest) = raw_tok.strip_prefix("mcp__") {
+            let srv = rest.split("__").next().unwrap_or("");
+            if !srv.is_empty() {
+                bucket.add_mcp(srv);
+            }
+        }
+    }
+
+    // Extract full URLs (preserving owner/org subpath on multi-tenant hosts).
+    let mut tracked_multi_hosts = BTreeSet::new();
+    for scheme in ["https://", "http://"] {
+        let mut rest = markdown;
+        while let Some(idx) = rest.find(scheme) {
+            let slice = &rest[idx..];
+            let end = slice
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '\'' | '"' | '`'))
+                .unwrap_or(slice.len());
+            let raw_url = &slice[..end];
+            if let Some(dest) = narrow_url_to_destination_candidate(raw_url) {
+                if let Some((h, _)) = dest.split_once('/') {
+                    tracked_multi_hosts.insert(h.to_string());
+                }
+                bucket.add_destination(&dest);
+            }
+            rest = &slice[scheme.len()..];
+        }
+    }
+    for host in &profile.hosts {
+        if !tracked_multi_hosts.contains(&host.to_ascii_lowercase()) {
+            bucket.add_destination(host);
+        }
+    }
+
+    // Extract read-only `gh api repos/<org>/<repo>` or `gh api orgs/<org>` mentions.
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        let ll = trimmed.to_ascii_lowercase();
+        if ll.contains("-x ")
+            || ll.contains("--method")
+            || ll.contains(" -f ")
+            || ll.contains(" --field")
+            || ll.contains(" --raw-field")
+        {
+            continue;
+        }
+        if let Some(idx) = ll.find("gh api ") {
+            let after = trimmed[idx + "gh api ".len()..].trim_start();
+            let endpoint = after
+                .split_whitespace()
+                .find(|t| !t.starts_with('-'))
+                .unwrap_or("")
+                .trim_matches(|c: char| matches!(c, '/' | '`' | '\'' | '"' | ')' | ','));
+            let segs: Vec<&str> = endpoint
+                .split('/')
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "."
+                        && *s != ".."
+                        && !s.contains(['<', '>', '{', '}', '$', '*'])
+                })
+                .collect();
+            if segs.first() == Some(&"repos") && segs.len() >= 3 {
+                bucket.add_gh_api(&format!("repos/{}/{}", segs[1], segs[2]));
+            } else if matches!(segs.first().copied(), Some("orgs" | "users")) && segs.len() >= 2 {
+                bucket.add_gh_api(&format!("{}/{}", segs[0], segs[1]));
+            }
+        }
+    }
+}
+
+fn extract_audit_gh_api_prefix(reason: &str) -> Option<String> {
+    let marker = "agent-taint allow-gh-api add ";
+    let idx = reason.find(marker)?;
+    let after = &reason[idx + marker.len()..];
+    let token: String = after
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | '`' | '\'' | '"'))
+        .collect();
+    let clean = token.trim_matches('/');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn extract_audit_strict_tool_candidate(reason: &str, detail: Option<&str>) -> Option<String> {
+    if !reason.contains("shell command not in allow_commands") {
+        return None;
+    }
+    let cmdline = detail?.trim();
+    let mut words: Vec<String> = Vec::new();
+    for tok in cmdline.split_whitespace() {
+        if matches!(tok, "&&" | "||" | ";" | "|") {
+            break;
+        }
+        if words.is_empty() && tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        let clean = tok.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
+        if clean.is_empty() || clean.starts_with('$') {
+            if words.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if clean.starts_with('-') {
+            if words.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if words.is_empty() {
+            let base = clean.rsplit('/').next().unwrap_or(clean);
+            if base.is_empty() {
+                return None;
+            }
+            words.push(base.to_string());
+            if !matches!(
+                base.to_ascii_lowercase().as_str(),
+                "kubectl" | "docker" | "podman" | "helm" | "git" | "cargo" | "gh"
+            ) {
+                break;
+            }
+        } else {
+            words.push(clean.to_string());
+            break;
+        }
+    }
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
+}
+
+fn fold_audit_entry_into_bucket(entry: &AuditLogEntry, bucket: &mut PermCandidateBucket) {
+    bucket.audit_events += 1;
+    if let Some(ref srv) = entry.mcp_server {
+        bucket.add_mcp(srv);
+    }
+    if let Some(ref host) = entry.target_host {
+        let h = host.trim();
+        let looks_semver = h.strip_prefix('v').is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        });
+        if !h.is_empty() && !looks_semver && (h.contains('.') || h.contains('/')) {
+            bucket.add_destination(h);
+        }
+    }
+    if entry.phase == "pre" {
+        if let Some(prefix) = extract_audit_gh_api_prefix(&entry.reason) {
+            bucket.add_gh_api(&prefix);
+        }
+        if let Some(cmd) =
+            extract_audit_strict_tool_candidate(&entry.reason, entry.detail.as_deref())
+        {
+            bucket.add_tool(&cmd);
+        }
+    }
+}
+
+fn load_audit_log_entries(path: Option<&Path>) -> Vec<AuditLogEntry> {
+    let Some(p) = path else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<AuditLogEntry>(line).ok())
+        .collect()
+}
+
+fn cwd_matches_repo_root(cwd: &str, repo_root: &str) -> bool {
+    let c = cwd.trim_end_matches('/');
+    let r = repo_root.trim_end_matches('/');
+    if c == r || c.starts_with(&format!("{r}/")) {
+        return true;
+    }
+    fs::canonicalize(c)
+        .ok()
+        .and_then(|cp| cp.to_str().map(String::from))
+        .is_some_and(|canon| canon == r || canon.starts_with(&format!("{r}/")))
+}
+
+fn synthesize_repo_permission_suggestions(
+    report: &ScanReport,
+    audit_entries: &[AuditLogEntry],
+    skill_filter: Option<&str>,
+    apply: bool,
+) -> Result<Vec<SuggestedFileManifest>> {
+    let repo_root_path = PathBuf::from(&report.repo_root);
+    let skill_filter_norm = skill_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut skill_buckets: Vec<(&scanner::SkillProfile, PermCandidateBucket)> = Vec::new();
+    for sk in &report.skills {
+        if let Some(target) = skill_filter_norm
+            && !sk.name.eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        let mut bucket = PermCandidateBucket::default();
+        bucket.seed_existing(report.permissions.get(&sk.file));
+        let abs_skill = repo_root_path.join(&sk.file);
+        if let Ok(md) = fs::read_to_string(&abs_skill) {
+            extract_static_skill_candidates(&md, sk, &mut bucket);
+        }
+        skill_buckets.push((sk, bucket));
+    }
+
+    let mut repo_bucket = PermCandidateBucket::default();
+    let repo_doc_rel = ["CLAUDE.md", "AGENTS.md", "GEMINI.md", ".claude/CLAUDE.md"]
+        .into_iter()
+        .find(|cand| report.files.contains_key(*cand))
+        .unwrap_or("CLAUDE.md")
+        .to_string();
+    let repo_doc_exists = repo_root_path.join(&repo_doc_rel).is_file();
+
+    if skill_filter_norm.is_none() {
+        repo_bucket.seed_existing(report.permissions.get(&repo_doc_rel));
+        for srv in &report.mcp_servers {
+            repo_bucket.add_mcp(&srv.name);
+        }
+    }
+
+    for entry in audit_entries {
+        let in_repo = entry
+            .cwd
+            .as_deref()
+            .is_some_and(|c| cwd_matches_repo_root(c, &report.repo_root));
+        let ev_skill = entry.skill.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(ev_sk_name) = ev_skill
+            && (in_repo || entry.cwd.is_none())
+            && let Some((_, bucket)) = skill_buckets
+                .iter_mut()
+                .find(|(sk, _)| sk.name.eq_ignore_ascii_case(ev_sk_name))
+        {
+            fold_audit_entry_into_bucket(entry, bucket);
+            continue;
+        }
+
+        if !in_repo {
+            continue;
+        }
+
+        if skill_filter_norm.is_some() {
+            if ev_skill.is_none() && skill_buckets.len() == 1 {
+                fold_audit_entry_into_bucket(entry, &mut skill_buckets[0].1);
+            }
+        } else {
+            fold_audit_entry_into_bucket(entry, &mut repo_bucket);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (sk, bucket) in skill_buckets {
+        let perms = permissions::DeclaredPermissions {
+            scope: permissions::GrantScope::Skill,
+            tools: bucket.tools.into_iter().collect(),
+            destinations: bucket.destinations.into_iter().collect(),
+            mcps: bucket.mcps.into_iter().collect(),
+            gh_api: bucket.gh_api.into_iter().collect(),
+        };
+        if perms.is_empty() && bucket.skipped.is_empty() {
+            continue;
+        }
+        let existing = report.permissions.get(&sk.file);
+        let already_declared = existing == Some(&perms);
+        let abs_path = repo_root_path.join(&sk.file);
+        let file_exists = abs_path.is_file();
+        let mut applied = false;
+        if apply && file_exists && !perms.is_empty() && !already_declared {
+            let cur = fs::read_to_string(&abs_path)
+                .with_context(|| format!("reading {}", abs_path.display()))?;
+            let updated = permissions::upsert_permissions_in_markdown(&cur, &perms, true);
+            fs::write(&abs_path, updated)
+                .with_context(|| format!("writing {}", abs_path.display()))?;
+            applied = true;
+        }
+        let yaml = permissions::format_frontmatter_permissions_yaml(&perms);
+        out.push(SuggestedFileManifest {
+            file: sk.file.clone(),
+            skill: Some(sk.name.clone()),
+            scope: permissions::GrantScope::Skill,
+            file_exists,
+            already_declared,
+            applied,
+            audit_events: bucket.audit_events,
+            permissions: perms,
+            skipped: bucket.skipped.into_iter().collect(),
+            yaml,
+        });
+    }
+
+    if skill_filter_norm.is_none() {
+        let repo_perms = permissions::DeclaredPermissions {
+            scope: permissions::GrantScope::Repo,
+            tools: repo_bucket.tools.into_iter().collect(),
+            destinations: repo_bucket.destinations.into_iter().collect(),
+            mcps: repo_bucket.mcps.into_iter().collect(),
+            gh_api: repo_bucket.gh_api.into_iter().collect(),
+        };
+        if !repo_perms.is_empty() || !repo_bucket.skipped.is_empty() {
+            let existing = report.permissions.get(&repo_doc_rel);
+            let already_declared = existing == Some(&repo_perms);
+            let abs_path = repo_root_path.join(&repo_doc_rel);
+            let mut applied = false;
+            if apply && repo_doc_exists && !repo_perms.is_empty() && !already_declared {
+                let cur = fs::read_to_string(&abs_path)
+                    .with_context(|| format!("reading {}", abs_path.display()))?;
+                let updated = permissions::upsert_permissions_in_markdown(&cur, &repo_perms, false);
+                fs::write(&abs_path, updated)
+                    .with_context(|| format!("writing {}", abs_path.display()))?;
+                applied = true;
+            }
+            let yaml = permissions::format_fenced_permissions_block(&repo_perms);
+            out.push(SuggestedFileManifest {
+                file: repo_doc_rel,
+                skill: None,
+                scope: permissions::GrantScope::Repo,
+                file_exists: repo_doc_exists,
+                already_declared,
+                applied,
+                audit_events: repo_bucket.audit_events,
+                permissions: repo_perms,
+                skipped: repo_bucket.skipped.into_iter().collect(),
+                yaml,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+fn run_suggest_permissions(
+    repo_path: &Path,
+    audit_log_override: Option<&Path>,
+    skill_filter: Option<&str>,
+    apply: bool,
+    json_out: bool,
+) -> Result<()> {
+    let report = scan_repo(repo_path)?;
+    let default_audit = trusted_os_home_dir()
+        .ok()
+        .map(|h| h.join(".cache/agent-taint/audit.jsonl"));
+    let audit_path = audit_log_override
+        .map(PathBuf::from)
+        .or(default_audit);
+    let audit_entries = load_audit_log_entries(audit_path.as_deref());
+    let suggestions =
+        synthesize_repo_permission_suggestions(&report, &audit_entries, skill_filter, apply)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&suggestions)?);
+        return Ok(());
+    }
+
+    let st = Style::stdout();
+    println!(
+        "{}",
+        st.section("Suggested Runtime Permission Manifests")
+    );
+    println!("  {} {}", st.dim("Repo:"), st.bold(&report.repo_root));
+    if let Some(ref ap) = audit_path
+        && ap.exists()
+    {
+        println!(
+            "  {} {} ({} total event(s))",
+            st.dim("Audit:"),
+            ap.display(),
+            audit_entries.len()
+        );
+    }
+    println!();
+
+    if suggestions.is_empty() {
+        println!(
+            "  No grantable skill or repository permissions discovered{}.",
+            skill_filter
+                .map(|s| format!(" for skill `{s}`"))
+                .unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    let mut any_applied = false;
+    let mut any_pending = false;
+    for s in &suggestions {
+        let status_badge = if s.applied {
+            any_applied = true;
+            st.green("[applied]")
+        } else if s.already_declared {
+            st.green("[up-to-date]")
+        } else if !s.file_exists {
+            any_pending = true;
+            st.yellow("[create file to apply]")
+        } else {
+            any_pending = true;
+            st.yellow("[suggested]")
+        };
+        let label = match &s.skill {
+            Some(sk) => format!("{} (skill `{sk}`, scope: {})", s.file, s.scope),
+            None => format!("{} (repo-wide, scope: {})", s.file, s.scope),
+        };
+        println!("  {} {}", status_badge, st.bold(&label));
+        if !s.permissions.is_empty() {
+            for line in s.yaml.lines() {
+                println!("    {line}");
+            }
+        } else {
+            println!("    {}", st.dim("(no safe auto-grantable items)"));
+        }
+        for sk in &s.skipped {
+            println!("    {}", st.dim(&format!("# skipped: {sk}")));
+        }
+        println!();
+    }
+
+    if any_applied {
+        println!(
+            "{} review {} and sign the updated manifest(s) with {}.",
+            st.bold("Next:"),
+            st.cyan("git diff"),
+            st.cyan("agent-gate approve")
+        );
+    } else if any_pending {
+        println!(
+            "{} write these manifests automatically with {}, then sign with {}.",
+            st.bold("Next:"),
+            st.cyan("agent-gate suggest-permissions --apply"),
+            st.cyan("agent-gate approve")
+        );
+    }
+    Ok(())
+}
+
 fn render_init_shell(
     verify: SignMode,
     allowed_signers: Option<&Path>,
@@ -1896,6 +2646,16 @@ fn real_main() -> Result<ExitCode> {
                     return Ok(ExitCode::from(1));
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::SuggestPermissions {
+            path,
+            audit_log,
+            skill,
+            apply,
+            json,
+        } => {
+            run_suggest_permissions(&path, audit_log.as_deref(), skill.as_deref(), apply, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Prune {
@@ -3266,5 +4026,150 @@ mod tests {
                 .contains("local approvals cannot override org pins"),
             "{drifted_force:#}"
         );
+    }
+
+    #[test]
+    fn suggest_permissions_synthesizes_and_applies_scoped_skill_and_repo_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join(".claude/skills/bee-ops")).unwrap();
+        fs::write(
+            root.join(".claude/skills/bee-ops/SKILL.md"),
+            concat!(
+                "---\n",
+                "name: bee-ops\n",
+                "description: Query Bee metrics and cluster pods\n",
+                "tools: Bash, mcp__grafana__query_prometheus\n",
+                "---\n",
+                "# Bee Ops\n",
+                "Run `kubectl get pods` and inspect https://prometheus.bee1.internal/api/v1/query\n",
+                "or compare against https://github.com/ethersphere/bee/releases and `gh api repos/ethersphere/bee/releases`.\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"plur":{"command":"plur-mcp","args":[]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("CLAUDE.md"),
+            "# Project Rules\nKeep commits small.\n",
+        )
+        .unwrap();
+
+        let audit_path = root.join("mock-audit.jsonl");
+        let root_str = root.to_string_lossy().to_string();
+        let audit_lines = [
+            serde_json::json!({
+                "phase": "pre",
+                "tool": "Bash",
+                "target_host": "loki.bee1.internal",
+                "reason": "agent-taint: destination host requires confirmation",
+                "cwd": root_str,
+                "skill": "bee-ops"
+            }),
+            serde_json::json!({
+                "phase": "pre",
+                "tool": "Bash",
+                "target_host": "github.com",
+                "reason": "agent-taint: destination host requires confirmation",
+                "cwd": root_str,
+                "skill": "bee-ops"
+            }),
+            serde_json::json!({
+                "phase": "pre",
+                "tool": "Bash",
+                "reason": "agent-taint (strict): shell command not in allow_commands requires confirmation",
+                "detail": "python3 -c 'print(1)'",
+                "cwd": root_str,
+                "skill": "bee-ops"
+            }),
+            serde_json::json!({
+                "phase": "pre",
+                "tool": "Bash",
+                "reason": "agent-taint: `gh api` endpoint `orgs/ethersphere/members` is not allowlisted (run `agent-taint allow-gh-api add orgs/ethersphere/`)",
+                "detail": "gh api orgs/ethersphere/members",
+                "cwd": root_str
+            }),
+        ];
+        fs::write(
+            &audit_path,
+            audit_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let initial_report = scan_repo(&root).unwrap();
+        let audit_entries = load_audit_log_entries(Some(&audit_path));
+        let applied = synthesize_repo_permission_suggestions(
+            &initial_report,
+            &audit_entries,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 2);
+
+        let skill_sugg = applied
+            .iter()
+            .find(|s| s.skill.as_deref() == Some("bee-ops"))
+            .unwrap();
+        assert!(skill_sugg.applied);
+        assert_eq!(skill_sugg.scope, permissions::GrantScope::Skill);
+        assert_eq!(skill_sugg.permissions.mcps, vec!["grafana"]);
+        assert_eq!(skill_sugg.permissions.tools, vec!["kubectl get"]);
+        assert_eq!(
+            skill_sugg.permissions.destinations,
+            vec![
+                "github.com/ethersphere",
+                "loki.bee1.internal",
+                "prometheus.bee1.internal"
+            ]
+        );
+        assert_eq!(
+            skill_sugg.permissions.gh_api,
+            vec!["repos/ethersphere/bee"]
+        );
+        // Bare `github.com` and `python3` from audit log must be rejected into `skipped`:
+        assert!(skill_sugg.skipped.iter().any(|s| s.contains("github.com")));
+        assert!(skill_sugg.skipped.iter().any(|s| s.contains("python3")));
+
+        let repo_sugg = applied.iter().find(|s| s.skill.is_none()).unwrap();
+        assert!(repo_sugg.applied);
+        assert_eq!(repo_sugg.file, "CLAUDE.md");
+        assert_eq!(repo_sugg.scope, permissions::GrantScope::Repo);
+        assert_eq!(repo_sugg.permissions.mcps, vec!["plur"]);
+        assert_eq!(repo_sugg.permissions.gh_api, vec!["orgs/ethersphere"]);
+
+        // Re-scanning the repo after `--apply` must parse both manifests with zero HIGH findings
+        // and recognize them as `already_declared` on a second pass!
+        let rescanned = scan_repo(&root).unwrap();
+        assert_eq!(
+            rescanned.high_count(),
+            0,
+            "unexpected findings after --apply: {:?}",
+            rescanned.findings
+        );
+        assert_eq!(
+            rescanned.permissions.get(".claude/skills/bee-ops/SKILL.md"),
+            Some(&skill_sugg.permissions)
+        );
+        assert_eq!(
+            rescanned.permissions.get("CLAUDE.md"),
+            Some(&repo_sugg.permissions)
+        );
+
+        let second_pass = synthesize_repo_permission_suggestions(
+            &rescanned,
+            &audit_entries,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(second_pass.iter().all(|s| s.already_declared && !s.applied));
     }
 }

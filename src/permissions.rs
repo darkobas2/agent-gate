@@ -796,6 +796,184 @@ pub fn parse_declared_permissions(text: &str) -> PermissionParseOutcome {
     }
 }
 
+pub fn format_frontmatter_permissions_yaml(perms: &DeclaredPermissions) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("permissions:\n");
+    let _ = writeln!(out, "  scope: {}", perms.scope);
+    let write_list = |buf: &mut String, key: &str, items: &[String]| {
+        if !items.is_empty() {
+            let _ = writeln!(buf, "  {key}:");
+            for it in items {
+                let _ = writeln!(buf, "    - {it}");
+            }
+        }
+    };
+    write_list(&mut out, "tools", &perms.tools);
+    write_list(&mut out, "destinations", &perms.destinations);
+    write_list(&mut out, "mcps", &perms.mcps);
+    write_list(&mut out, "gh_api", &perms.gh_api);
+    out
+}
+
+pub fn format_fenced_permissions_block(perms: &DeclaredPermissions) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("```permissions\n");
+    if perms.scope == GrantScope::Skill {
+        out.push_str("scope: skill\n");
+    }
+    let write_list = |buf: &mut String, key: &str, items: &[String]| {
+        if !items.is_empty() {
+            let _ = writeln!(buf, "{key}:");
+            for it in items {
+                let _ = writeln!(buf, "  - {it}");
+            }
+        }
+    };
+    write_list(&mut out, "tools", &perms.tools);
+    write_list(&mut out, "destinations", &perms.destinations);
+    write_list(&mut out, "mcps", &perms.mcps);
+    write_list(&mut out, "gh_api", &perms.gh_api);
+    out.push_str("```\n");
+    out
+}
+
+/// Insert or replace the `permissions:` manifest in a skill/agent Markdown file (YAML frontmatter)
+/// or root instruction Markdown file (`CLAUDE.md` / `AGENTS.md` fenced ```` ```permissions ```` block).
+pub fn upsert_permissions_in_markdown(
+    existing: &str,
+    perms: &DeclaredPermissions,
+    prefer_frontmatter: bool,
+) -> String {
+    let lines: Vec<&str> = existing.lines().map(|l| l.trim_end_matches('\r')).collect();
+
+    // 1. If the file starts with YAML frontmatter (`---`), update or insert `permissions:` inside it.
+    if lines.first().is_some_and(|l| l.trim() == "---")
+        && let Some(end_rel) = lines[1..]
+            .iter()
+            .position(|l| matches!(l.trim(), "---" | "..."))
+    {
+        let fm_end = 1 + end_rel;
+        let fm = &lines[1..fm_end];
+        let mut new_fm: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        let mut replaced = false;
+        let yaml_block = format_frontmatter_permissions_yaml(perms);
+
+        while i < fm.len() {
+            let clean = strip_inline_yaml_comment(fm[i]);
+            let trimmed = clean.trim();
+            let indent = clean.len() - clean.trim_start().len();
+            if indent == 0
+                && let Some((k, v)) = trimmed.split_once(':')
+                && matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "permissions" | "agent-taint" | "agent_taint" | "agent-gate" | "agent_gate"
+                )
+                && v.trim().is_empty()
+            {
+                if !replaced {
+                    for yl in yaml_block.lines() {
+                        new_fm.push(yl.to_string());
+                    }
+                    replaced = true;
+                }
+                i += 1;
+                while i < fm.len() {
+                    let sc = strip_inline_yaml_comment(fm[i]);
+                    let st = sc.trim();
+                    if !st.is_empty() && (sc.len() - sc.trim_start().len()) == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            new_fm.push(fm[i].to_string());
+            i += 1;
+        }
+        if !replaced {
+            for yl in yaml_block.lines() {
+                new_fm.push(yl.to_string());
+            }
+        }
+
+        let mut out = String::from("---\n");
+        for l in &new_fm {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(lines[fm_end]);
+        out.push('\n');
+        for l in &lines[fm_end + 1..] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        return out;
+    }
+
+    // 2. If the body already contains a ```permissions fenced block, replace it in place.
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(tag) = trimmed.strip_prefix("```") {
+            let is_perm = matches!(
+                tag.trim().to_ascii_lowercase().as_str(),
+                "permissions"
+                    | "agent-permissions"
+                    | "agent-taint"
+                    | "agent_taint"
+                    | "agent-gate"
+                    | "agent_gate"
+            );
+            let mut end = i + 1;
+            while end < lines.len() && !lines[end].trim().starts_with("```") {
+                end += 1;
+            }
+            if is_perm && end < lines.len() {
+                let mut out = String::new();
+                for l in &lines[..i] {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                out.push_str(&format_fenced_permissions_block(perms));
+                for l in &lines[end + 1..] {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                return out;
+            }
+            i = (end + 1).min(lines.len());
+            continue;
+        }
+        i += 1;
+    }
+
+    // 3. Otherwise prepend YAML frontmatter for skill/agent files, or append fenced block for CLAUDE.md/AGENTS.md.
+    if prefer_frontmatter {
+        let mut out = String::from("---\n");
+        out.push_str(&format_frontmatter_permissions_yaml(perms));
+        out.push_str("---\n");
+        if !existing.is_empty() {
+            if !existing.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(existing);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out
+    } else {
+        let mut out = existing.trim_end().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("## Agent Permissions\n\n");
+        out.push_str(&format_fenced_permissions_block(perms));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +1059,48 @@ permissions:
             10,
             "expected 10 errors, got: {:?}",
             out.errors
+        );
+    }
+
+    #[test]
+    fn upsert_permissions_preserves_frontmatter_and_fenced_markdown_roundtrip() {
+        let orig_skill = "---\nname: bee-ops\ndescription: Ops checks\n---\n# Bee Ops\nRun checks.\n";
+        let perms = DeclaredPermissions {
+            scope: GrantScope::Skill,
+            tools: vec!["kubectl get".into()],
+            destinations: vec!["prometheus.bee1.internal".into()],
+            mcps: vec!["grafana".into()],
+            gh_api: vec!["orgs/ethersphere".into()],
+        };
+        let updated = upsert_permissions_in_markdown(orig_skill, &perms, true);
+        assert!(updated.contains("name: bee-ops"));
+        assert!(updated.contains("# Bee Ops\nRun checks.\n"));
+        let parsed = parse_declared_permissions(&updated);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert_eq!(parsed.permissions, perms);
+
+        // Second upsert replaces `permissions:` cleanly without duplicating it:
+        let mut perms2 = perms.clone();
+        perms2.tools.push("helm list".into());
+        perms2.tools.sort();
+        let updated2 = upsert_permissions_in_markdown(&updated, &perms2, true);
+        assert_eq!(updated2.matches("permissions:").count(), 1);
+        assert_eq!(parse_declared_permissions(&updated2).permissions, perms2);
+
+        // Root instruction file without frontmatter appends fenced block and updates in place:
+        let claude_md = "# Project Guide\nFollow coding standards.\n";
+        let repo_perms = DeclaredPermissions {
+            scope: GrantScope::Repo,
+            tools: vec!["cargo clippy".into()],
+            destinations: vec!["crates.io".into()],
+            mcps: vec![],
+            gh_api: vec![],
+        };
+        let updated_claude = upsert_permissions_in_markdown(claude_md, &repo_perms, false);
+        assert!(updated_claude.contains("## Agent Permissions"));
+        assert_eq!(
+            parse_declared_permissions(&updated_claude).permissions,
+            repo_perms
         );
     }
 }
