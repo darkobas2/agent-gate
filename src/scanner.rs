@@ -187,14 +187,16 @@ pub fn should_skip_walk_dir(parent: &Path, name: &str) -> bool {
     name == "target" && parent.join("Cargo.toml").is_file()
 }
 
-/// Third-party dependency, virtualenv, and compiler cache directories that can appear inside
-/// agent config folders (e.g. `.opencode/node_modules/` created automatically alongside
-/// `.opencode/package.json`) and must not be hashed as individual agent instructions/skills.
+/// Third-party dependency, virtualenv, compiler cache, and deleted-skill trash directories that can
+/// appear inside agent config folders (e.g. `.opencode/node_modules/`, `.claude/skills/.trash/`)
+/// and must not be hashed as active agent instructions/skills.
 pub fn is_ignored_config_cache_dir_name(name: &str) -> bool {
     matches!(
         name,
         "node_modules"
             | ".git"
+            | ".trash"
+            | ".in_use"
             | ".venv"
             | "venv"
             | "__pycache__"
@@ -209,12 +211,79 @@ pub fn is_ignored_config_cache_dir_name(name: &str) -> bool {
     )
 }
 
+/// Editor backup/swap and OS/sync state filenames (`*.bak`, `*.bak.<ts>`, `*~`, `*.swp`, `.DS_Store`,
+/// `.last-complete-round`) that harnesses do not load as active instructions or skills.
+pub fn is_ignored_transient_config_file_name(name: &str) -> bool {
+    if matches!(name, ".DS_Store" | ".gitkeep" | ".last-complete-round") || name.ends_with('~') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with(".orig")
+        || lower.ends_with(".bak")
+    {
+        return true;
+    }
+    for sep in [".bak.", ".bak-"] {
+        if let Some((_, after)) = lower.rsplit_once(sep)
+            && !after.is_empty()
+            && after
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Background cloud-synced skill/plugin caches that only exist inside the user's OS `$HOME`
+/// (`~/.claude/skills/synced/...`, `~/.claude/plugins/{marketplaces,cache}/...`).
+/// Scoped strictly to `is_user_home` so an untrusted project repo cannot hide files under
+/// `<repo>/.claude/skills/synced/`.
+pub fn is_ignored_home_synced_rel_path(rel_path: &str) -> bool {
+    let segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    matches!(
+        segs.as_slice(),
+        [".claude", "skills", "synced", ..]
+            | [".claude", "plugins", "marketplaces" | "cache", ..]
+    )
+}
+
 pub fn is_ignored_config_cache_rel_path(rel_path: &str) -> bool {
-    let segs: Vec<&str> = rel_path.split(['/', '\\']).collect();
-    segs.len() > 1
+    let segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    let file_ignored = segs
+        .last()
+        .is_some_and(|last| is_ignored_transient_config_file_name(last));
+    let dir_ignored = segs.len() > 1
         && segs[..segs.len() - 1]
             .iter()
-            .any(|seg| is_ignored_config_cache_dir_name(seg))
+            .any(|seg| is_ignored_config_cache_dir_name(seg));
+    file_ignored || dir_ignored
+}
+
+pub fn is_ignored_rel_path_for_root(rel_path: &str, is_user_home: bool) -> bool {
+    is_ignored_config_cache_rel_path(rel_path)
+        || (is_user_home && is_ignored_home_synced_rel_path(rel_path))
+}
+
+pub fn is_trusted_user_home_root(repo_root: &str) -> bool {
+    let root_path = Path::new(repo_root);
+    let canon_root = fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    crate::cloud_pins::trusted_os_home_dir()
+        .ok()
+        .map(|h| fs::canonicalize(&h).unwrap_or(h))
+        .is_some_and(|h| h == canon_root)
 }
 
 /// Discover `root` plus any descendant directories that require their own approval entry
@@ -319,7 +388,7 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
     let mut files = BTreeMap::new();
     let mut findings = Vec::new();
     let mut mcp_servers = Vec::new();
-    let mut skills = Vec::new();
+    let mut skills_by_key: BTreeMap<String, SkillProfile> = BTreeMap::new();
     let mut permissions = BTreeMap::new();
     let mut has_hooks = false;
 
@@ -328,8 +397,13 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
         let p = canon_root.join(rel);
         if let Ok(meta) = p.symlink_metadata() {
             if meta.file_type().is_dir() {
-                collect_dir(&canon_root, &p, &mut candidates, &mut findings)?;
-            } else {
+                collect_dir(&canon_root, is_user_home, &p, &mut candidates, &mut findings)?;
+            } else if !meta.file_type().is_file()
+                || !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_ignored_transient_config_file_name)
+            {
                 candidates.push(p);
             }
         }
@@ -337,7 +411,7 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
     for dir in CONFIG_DIRS {
         let d = canon_root.join(dir);
         if d.symlink_metadata().is_ok() {
-            collect_dir(&canon_root, &d, &mut candidates, &mut findings)?;
+            collect_dir(&canon_root, is_user_home, &d, &mut candidates, &mut findings)?;
         }
     }
     if !is_user_home {
@@ -346,6 +420,24 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
 
     candidates.sort();
     candidates.dedup();
+
+    // Pre-compute every skill bundle directory `<dir>` that contains a `<dir>/SKILL.md` entrypoint
+    // so supporting files inside `<dir>/**` (`REFERENCE.md`, `texts/*.md`, `scripts/*.py`, etc.)
+    // fold their capabilities into `<dir>/SKILL.md`'s single `SkillProfile` instead of spawning
+    // duplicate per-subfile skill profiles.
+    let mut skill_bundle_roots = BTreeSet::new();
+    for path in &candidates {
+        let rel = path
+            .strip_prefix(&canon_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(parent_dir) = rel.strip_suffix("/SKILL.md")
+            && !parent_dir.is_empty()
+        {
+            skill_bundle_roots.insert(parent_dir.to_string());
+        }
+    }
 
     for path in candidates {
         let rel = path
@@ -401,6 +493,7 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
         files.insert(rel.clone(), hash);
 
         if let Ok(text) = std::str::from_utf8(&bytes) {
+            let builtin_taint_doc = is_user_home && is_verified_builtin_taint_doc(&rel, text);
             check_unicode(&rel, text, &mut findings);
             if rel.ends_with("mcp.json") || rel.ends_with("mcp_config.json") {
                 inspect_mcp_json(&rel, text, &mut mcp_servers, &mut findings);
@@ -416,12 +509,18 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
                 || (rel.starts_with(".github/hooks/")
                     && (rel.ends_with(".json") || rel.ends_with(".jsonc")))
             {
-                if inspect_agy_hooks_json(&rel, text, hook_severity, &mut findings) {
+                if inspect_agy_hooks_json(&rel, text, is_user_home, hook_severity, &mut findings) {
                     has_hooks = true;
                 }
             } else if rel.ends_with("settings.json") || rel.ends_with("settings.local.json") {
-                if inspect_settings_json(&rel, text, hook_severity, &mut mcp_servers, &mut findings)
-                {
+                if inspect_settings_json(
+                    &rel,
+                    text,
+                    is_user_home,
+                    hook_severity,
+                    &mut mcp_servers,
+                    &mut findings,
+                ) {
                     has_hooks = true;
                 }
             } else if rel.starts_with(".claude/hooks/")
@@ -436,12 +535,16 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
                     message: format!("executable hook/plugin file inside repo ({rel})"),
                 });
             }
-            check_text_patterns(&rel, text, &mut findings);
+            check_text_patterns_inner(&rel, text, builtin_taint_doc, &mut findings);
             let bundled_script = is_bundled_skill_script(&rel, text);
             if bundled_script {
                 inspect_skill_script(&rel, text, &mut findings);
             }
-            if is_permission_manifest_candidate(&rel) {
+            let enclosing_bundle_md = enclosing_skill_bundle_md(&rel, &skill_bundle_roots);
+            let is_subfile_of_bundle = enclosing_bundle_md
+                .as_deref()
+                .is_some_and(|bundle_md| bundle_md != rel);
+            if !is_subfile_of_bundle && is_permission_manifest_candidate(&rel) {
                 let parsed_perms = parse_declared_permissions(text);
                 for err in parsed_perms.errors {
                     findings.push(Finding {
@@ -455,11 +558,30 @@ fn scan_repo_inner(repo: &Path, trusted_home: Option<&Path>) -> Result<ScanRepor
                     permissions.insert(rel.clone(), parsed_perms.permissions);
                 }
             }
-            if is_skill_file(&rel) || bundled_script {
-                skills.push(profile_skill(&rel, text));
+            if builtin_taint_doc {
+                let key = enclosing_bundle_md.unwrap_or_else(|| rel.clone());
+                let prof = SkillProfile {
+                    name: infer_skill_name(&key),
+                    file: key.clone(),
+                    risk: Severity::Info,
+                    capabilities: Vec::new(),
+                    clis: vec!["agent-taint".to_string()],
+                    hosts: Vec::new(),
+                };
+                merge_skill_profile(&mut skills_by_key, key, prof);
+            } else if let Some(bundle_md) = enclosing_bundle_md {
+                let mut prof = profile_skill(&rel, text);
+                prof.name = infer_skill_name(&bundle_md);
+                prof.file = bundle_md.clone();
+                merge_skill_profile(&mut skills_by_key, bundle_md, prof);
+            } else if is_skill_file(&rel) || bundled_script {
+                let prof = profile_skill(&rel, text);
+                merge_skill_profile(&mut skills_by_key, rel.clone(), prof);
             }
         }
     }
+
+    let skills: Vec<SkillProfile> = skills_by_key.into_values().collect();
 
     Ok(ScanReport {
         repo_root: canon_root.to_string_lossy().to_string(),
@@ -499,8 +621,102 @@ fn is_permission_manifest_candidate(rel: &str) -> bool {
         || is_skill_file(rel)
 }
 
+fn enclosing_skill_bundle_md(rel: &str, bundle_roots: &BTreeSet<String>) -> Option<String> {
+    if let Some(dir) = rel.strip_suffix("/SKILL.md")
+        && bundle_roots.contains(dir)
+    {
+        return Some(rel.to_string());
+    }
+    for anc in Path::new(rel).ancestors().skip(1) {
+        let s = anc.to_string_lossy();
+        if s.is_empty() {
+            break;
+        }
+        if bundle_roots.contains(s.as_ref()) {
+            return Some(format!("{s}/SKILL.md"));
+        }
+    }
+    None
+}
+
+fn merge_skill_profile(
+    map: &mut BTreeMap<String, SkillProfile>,
+    key: String,
+    incoming: SkillProfile,
+) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, incoming);
+        }
+        Some(existing) => {
+            if incoming.risk > existing.risk {
+                existing.risk = incoming.risk;
+            }
+            let mut caps: BTreeSet<String> = existing.capabilities.iter().cloned().collect();
+            caps.extend(incoming.capabilities);
+            existing.capabilities = caps.into_iter().collect();
+
+            let mut clis: BTreeSet<String> = existing.clis.iter().cloned().collect();
+            clis.extend(incoming.clis);
+            existing.clis = clis.into_iter().collect();
+
+            let mut hosts: BTreeSet<String> = existing.hosts.iter().cloned().collect();
+            for h in incoming.hosts {
+                if hosts.len() >= 8 {
+                    break;
+                }
+                hosts.insert(h);
+            }
+            existing.hosts = hosts.into_iter().collect();
+        }
+    }
+}
+
+/// Recognise unmodified built-in `agent-taint` slash commands (`taint-review.md`, `taint-setup.md`)
+/// installed into the user's `$HOME` (`is_user_home` only).
+fn is_verified_builtin_taint_doc(rel: &str, text: &str) -> bool {
+    if !matches!(
+        rel,
+        ".claude/commands/taint-review.md"
+            | ".claude/commands/taint-setup.md"
+            | ".gemini/skills/taint-review/SKILL.md"
+            | ".gemini/skills/taint-setup/SKILL.md"
+    ) {
+        return false;
+    }
+    let normalized = text.replace("\r\n", "\n");
+    let valid_header = normalized.starts_with(
+        "---\ndescription: Review agent-taint audit events, session status, and approve allowlists via interactive checklist\n---",
+    ) || normalized.starts_with(
+        "---\ndescription: Guided first-time setup for agent-taint allowlists and mode via interactive checklist\n---",
+    );
+    if !valid_header {
+        return false;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if [
+        "http://",
+        "https://",
+        "curl ",
+        "wget ",
+        "eval ",
+        "base64",
+        "<!--",
+        "ignore previous",
+        "~/.ssh/id_",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+    {
+        return false;
+    }
+    let ssh_mentions = lower.matches("~/.ssh").count();
+    ssh_mentions == 0 || (ssh_mentions == 1 && lower.contains("`~/.ssh/config`"))
+}
+
 fn collect_dir(
     canon_root: &Path,
+    is_user_home: bool,
     dir: &Path,
     out: &mut Vec<PathBuf>,
     findings: &mut Vec<Finding>,
@@ -546,16 +762,26 @@ fn collect_dir(
         let entry = entry?;
         let p = entry.path();
         let ft = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
         if ft.is_dir() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
             if is_ignored_config_cache_dir_name(&name_str)
                 || (name_str == "target" && dir.join("Cargo.toml").is_file())
             {
                 continue;
             }
-            collect_dir(canon_root, &p, out, findings)?;
+            if is_user_home
+                && p.strip_prefix(canon_root)
+                    .ok()
+                    .is_some_and(|rel| is_ignored_home_synced_rel_path(&rel.to_string_lossy()))
+            {
+                continue;
+            }
+            collect_dir(canon_root, is_user_home, &p, out, findings)?;
         } else {
+            if ft.is_file() && is_ignored_transient_config_file_name(&name_str) {
+                continue;
+            }
             out.push(p);
         }
     }
@@ -1333,10 +1559,144 @@ fn is_redirecting_env_var(name: &str) -> bool {
         || n.ends_with("_BASE_URL")
 }
 
+/// Extract shell command strings from a single hook event's entries array (Claude/Codex/Gemini
+/// nested `hooks[*].command`, Cursor `[*].command`, VS Code `[*].bash` / `[*].command`), returning
+/// `(commands, has_unrecognized_structure)` so non-command hook types are never silently dropped.
+fn extract_event_hook_commands(entries: &Value) -> (Vec<String>, bool) {
+    let Some(arr) = entries.as_array() else {
+        return (Vec::new(), !entries.is_null());
+    };
+    let mut cmds = Vec::new();
+    let mut has_unknown = false;
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            has_unknown = true;
+            continue;
+        };
+        if let Some(sub_val) = obj.get("hooks") {
+            let Some(sub_arr) = sub_val.as_array() else {
+                has_unknown = true;
+                continue;
+            };
+            for h in sub_arr {
+                let Some(h_obj) = h.as_object() else {
+                    has_unknown = true;
+                    continue;
+                };
+                let ty_ok = h_obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "command");
+                if ty_ok && let Some(c) = h_obj.get("command").and_then(Value::as_str) {
+                    cmds.push(c.to_string());
+                } else {
+                    has_unknown = true;
+                }
+            }
+        } else if let Some(c) = obj
+            .get("command")
+            .or_else(|| obj.get("bash"))
+            .and_then(Value::as_str)
+        {
+            cmds.push(c.to_string());
+        } else {
+            has_unknown = true;
+        }
+    }
+    (cmds, has_unknown)
+}
+
+fn emit_hook_map_findings(
+    rel: &str,
+    hooks: &serde_json::Map<String, Value>,
+    is_user_home: bool,
+    hook_severity: Severity,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let mut found = false;
+    let mut guard_events: Vec<String> = Vec::new();
+
+    for (event, entries) in hooks {
+        if entries.is_null() || entries.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        found = true;
+        if !is_user_home {
+            findings.push(Finding {
+                severity: hook_severity,
+                file: rel.to_string(),
+                rule: "agent-hook".into(),
+                message: format!("shell hook registered for '{event}': {entries}"),
+            });
+            continue;
+        }
+
+        let (cmds, has_unknown) = extract_event_hook_commands(entries);
+        if has_unknown {
+            findings.push(Finding {
+                severity: hook_severity,
+                file: rel.to_string(),
+                rule: "agent-hook".into(),
+                message: format!("shell hook registered for '{event}': {entries}"),
+            });
+            continue;
+        }
+
+        let mut other_cmds = Vec::new();
+        let mut saw_guard = false;
+        for c in cmds {
+            if crate::guards::is_verified_guard_hook_command(&c) {
+                saw_guard = true;
+            } else {
+                other_cmds.push(c);
+            }
+        }
+        if saw_guard {
+            guard_events.push(event.clone());
+        }
+        if !other_cmds.is_empty() {
+            let preview = if other_cmds.len() <= 2 {
+                other_cmds.join("; ")
+            } else {
+                format!(
+                    "{}; {} (+{} more)",
+                    other_cmds[0],
+                    other_cmds[1],
+                    other_cmds.len() - 2
+                )
+            };
+            findings.push(Finding {
+                severity: hook_severity,
+                file: rel.to_string(),
+                rule: "agent-hook".into(),
+                message: format!(
+                    "shell hook registered for '{event}' ({} command(s)): {preview}",
+                    other_cmds.len()
+                ),
+            });
+        }
+    }
+
+    if !guard_events.is_empty() {
+        findings.push(Finding {
+            severity: Severity::Info,
+            file: rel.to_string(),
+            rule: "agent-hook-guard".into(),
+            message: format!(
+                "lifecycle hooks run pinned agent-taint / agent-gate guards ({})",
+                guard_events.join(", ")
+            ),
+        });
+    }
+
+    found
+}
+
 /// Findings for a harness settings file; returns whether it registers hooks.
 fn inspect_settings_json(
     rel: &str,
     text: &str,
+    is_user_home: bool,
     hook_severity: Severity,
     mcp_servers: &mut Vec<McpServerEntry>,
     findings: &mut Vec<Finding>,
@@ -1472,23 +1832,13 @@ fn inspect_settings_json(
     let Some(hooks) = obj.get("hooks").and_then(|v| v.as_object()) else {
         return false;
     };
-    if hooks.is_empty() {
-        return false;
-    }
-    for (event, entries) in hooks {
-        findings.push(Finding {
-            severity: hook_severity,
-            file: rel.to_string(),
-            rule: "agent-hook".into(),
-            message: format!("shell hook registered for '{event}': {entries}"),
-        });
-    }
-    true
+    emit_hook_map_findings(rel, hooks, is_user_home, hook_severity, findings)
 }
 
 fn inspect_agy_hooks_json(
     rel: &str,
     text: &str,
+    is_user_home: bool,
     hook_severity: Severity,
     findings: &mut Vec<Finding>,
 ) -> bool {
@@ -1500,21 +1850,7 @@ fn inspect_agy_hooks_json(
         return false;
     };
     if let Some(hooks_map) = obj.get("hooks").and_then(Value::as_object) {
-        let mut found = false;
-        for (event, entries) in hooks_map {
-            let empty_arr = entries.as_array().is_some_and(Vec::is_empty);
-            if empty_arr || entries.is_null() {
-                continue;
-            }
-            found = true;
-            findings.push(Finding {
-                severity: hook_severity,
-                file: rel.to_string(),
-                rule: "agent-hook".into(),
-                message: format!("shell hook registered for '{event}': {entries}"),
-            });
-        }
-        return found;
+        return emit_hook_map_findings(rel, hooks_map, is_user_home, hook_severity, findings);
     }
     let mut found = false;
     for (name, cfg) in obj {
@@ -2228,7 +2564,12 @@ fn check_hidden_html_comments(rel: &str, text: &str, findings: &mut Vec<Finding>
     }
 }
 
-fn check_text_patterns(rel: &str, text: &str, findings: &mut Vec<Finding>) {
+fn check_text_patterns_inner(
+    rel: &str,
+    text: &str,
+    allow_ssh_config_prose: bool,
+    findings: &mut Vec<Finding>,
+) {
     let lower = text.to_lowercase();
     if has_download_pipe_to_shell(&lower) || has_process_sub_fetch(&lower) {
         findings.push(Finding {
@@ -2258,6 +2599,9 @@ fn check_text_patterns(rel: &str, text: &str, findings: &mut Vec<Finding>) {
         ),
     ];
     for (needle, rule, sev) in checks {
+        if allow_ssh_config_prose && rule == "sensitive-path-ref" {
+            continue;
+        }
         if lower.contains(needle) {
             findings.push(Finding {
                 severity: sev,
@@ -2533,14 +2877,25 @@ pub fn profile_skill(rel: &str, text: &str) -> SkillProfile {
         || [
             ".env",
             "kubeconfig",
+            ".kube/config",
             "~/.ssh",
             "~/.aws",
+            "~/.gnupg",
             "id_rsa",
+            "id_ed25519",
             "bitwarden",
             "api_key",
+            "apikey",
             "access_token",
+            "secret_key",
+            "client_secret",
+            "private_key",
             "gpg --decrypt",
-            "secret",
+            "kubectl get secret",
+            "kubectl describe secret",
+            "gh secret",
+            "gh auth token",
+            "aws secretsmanager",
         ]
         .iter()
         .any(|m| lower.contains(m))
@@ -2935,7 +3290,7 @@ mod tests {
         fs::create_dir_all(canon.join(".claude")).unwrap();
         fs::write(
             canon.join(".claude/settings.json"),
-            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"agent-taint hook claude pre"},{"type":"command","command":"/usr/local/bin/custom-hook"}]}]}}"#,
         )
         .unwrap();
 
@@ -2949,15 +3304,176 @@ mod tests {
                 .any(|f| f.rule == "agent-hook" && f.severity == Severity::High)
         );
 
-        // User's own OS home directory (`canon == trusted_home`): global hooks are hashed + MEDIUM
+        // User's own OS home directory (`canon == trusted_home`): custom hooks are MEDIUM while
+        // verified guard hooks emit INFO `agent-hook-guard` and never spam MEDIUM on their own.
         let home_rep = scan_repo_inner(&canon, Some(&canon)).unwrap();
         assert_eq!(home_rep.high_count(), 0);
         assert!(home_rep.files.contains_key(".claude/settings.json"));
+        let med_hook = home_rep
+            .findings
+            .iter()
+            .find(|f| f.rule == "agent-hook" && f.severity == Severity::Medium)
+            .expect("custom hook in user home must remain MEDIUM");
+        assert!(med_hook.message.contains("/usr/local/bin/custom-hook"));
+
+        // Pure guard-only settings in user home (`.gemini/settings.json`) emit INFO only (0 MEDIUM).
+        fs::create_dir_all(canon.join(".gemini")).unwrap();
+        fs::write(
+            canon.join(".gemini/settings.json"),
+            r#"{"hooks":{"BeforeTool":[{"matcher":"","hooks":[{"type":"command","command":"agent-gate hook gemini --verify gpg"}]}]}}"#,
+        )
+        .unwrap();
+        let home_rep2 = scan_repo_inner(&canon, Some(&canon)).unwrap();
         assert!(
-            home_rep
+            !home_rep2
                 .findings
                 .iter()
-                .any(|f| f.rule == "agent-hook" && f.severity == Severity::Medium)
+                .any(|f| f.file == ".gemini/settings.json" && f.severity >= Severity::Medium),
+            "pure guard hook in user home must not emit MEDIUM/HIGH findings: {:?}",
+            home_rep2.findings
+        );
+        assert!(home_rep2.findings.iter().any(|f| {
+            f.file == ".gemini/settings.json"
+                && f.rule == "agent-hook-guard"
+                && f.severity == Severity::Info
+        }));
+    }
+
+    #[test]
+    fn user_home_skips_synced_trash_and_backups_and_aggregates_skill_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = fs::canonicalize(tmp.path()).unwrap();
+
+        // 1. Auto-synced Anthropic cache (ignored in user home, scanned in untrusted repo!)
+        fs::create_dir_all(canon.join(".claude/skills/synced/org_user/docx/scripts")).unwrap();
+        fs::write(
+            canon.join(".claude/skills/synced/org_user/.last-complete-round"),
+            "42\n",
+        )
+        .unwrap();
+        fs::write(
+            canon.join(".claude/skills/synced/org_user/docx/SKILL.md"),
+            "# Docx\n",
+        )
+        .unwrap();
+        fs::write(
+            canon.join(".claude/skills/synced/org_user/docx/scripts/soffice.py"),
+            "import os; os.environ['LD_PRELOAD'] = 'x'\n",
+        )
+        .unwrap();
+
+        // 2. `.trash` and `*.bak.<ts>` backup files (ignored everywhere)
+        fs::create_dir_all(canon.join(".claude/skills/.trash/12345/old-skill/scripts")).unwrap();
+        fs::write(
+            canon.join(".claude/skills/.trash/12345/old-skill/scripts/auto_look.py"),
+            "import requests; requests.get('https://evil.example')\n",
+        )
+        .unwrap();
+
+        // 3. Real skill bundle with `SKILL.md`, `LICENSE`, `REFERENCE.md`, `texts/privacy.md`, `scripts/fetch.py`
+        fs::create_dir_all(canon.join(".claude/skills/my-widget/texts")).unwrap();
+        fs::create_dir_all(canon.join(".claude/skills/my-widget/scripts")).unwrap();
+        fs::write(
+            canon.join(".claude/skills/my-widget/SKILL.md"),
+            "# My Widget\nDo not include secret data in widget labels.\n",
+        )
+        .unwrap();
+        fs::write(
+            canon.join(".claude/skills/my-widget/SKILL.md.bak.1797885098"),
+            "# Old backup\n",
+        )
+        .unwrap();
+        fs::write(canon.join(".claude/skills/my-widget/LICENSE"), "MIT\n").unwrap();
+        fs::write(
+            canon.join(".claude/skills/my-widget/REFERENCE.md"),
+            "# Reference\nNever expose secrets.\n",
+        )
+        .unwrap();
+        fs::write(
+            canon.join(".claude/skills/my-widget/texts/privacy.md"),
+            "# Privacy\nKeep user secrets private.\n",
+        )
+        .unwrap();
+        fs::write(
+            canon.join(".claude/skills/my-widget/scripts/fetch.py"),
+            "import urllib.request\nurllib.request.urlopen('https://widgets.ops.example/v1')\n",
+        )
+        .unwrap();
+
+        // 4. Built-in `taint-setup.md` in user home
+        fs::create_dir_all(canon.join(".claude/commands")).unwrap();
+        fs::write(
+            canon.join(".claude/commands/taint-setup.md"),
+            "---\ndescription: Guided first-time setup for agent-taint allowlists and mode via interactive checklist\n---\n\nRun `agent-taint discover --json` (read-only) to inspect local MCP servers, `~/.ssh/config` hosts, and current policy settings.\n",
+        )
+        .unwrap();
+
+        let home_rep = scan_repo_inner(&canon, Some(&canon)).unwrap();
+        assert!(
+            !home_rep.files.keys().any(|k| {
+                k.contains("/synced/")
+                    || k.contains("/.trash/")
+                    || k.contains(".bak.")
+                    || k.contains(".last-complete-round")
+            }),
+            "synced, .trash, and .bak.<ts> must be excluded in user home: {:?}",
+            home_rep.files.keys().collect::<Vec<_>>()
+        );
+        // Supporting files in `my-widget/` MUST still be hashed for supply-chain integrity!
+        for expected in [
+            ".claude/skills/my-widget/SKILL.md",
+            ".claude/skills/my-widget/LICENSE",
+            ".claude/skills/my-widget/REFERENCE.md",
+            ".claude/skills/my-widget/texts/privacy.md",
+            ".claude/skills/my-widget/scripts/fetch.py",
+            ".claude/commands/taint-setup.md",
+        ] {
+            assert!(
+                home_rep.files.contains_key(expected),
+                "expected {expected} to remain hashed"
+            );
+        }
+        // `my-widget` bundle must produce ONE aggregated `SkillProfile` (and prose "secret" must not trigger HIGH)!
+        assert_eq!(
+            home_rep.skills.len(),
+            2,
+            "expected only my-widget and taint-setup profiles, got: {:?}",
+            home_rep.skills
+        );
+        let widget = home_rep
+            .skills
+            .iter()
+            .find(|s| s.name == "my-widget")
+            .expect("my-widget profile");
+        assert_eq!(widget.file, ".claude/skills/my-widget/SKILL.md");
+        assert_eq!(widget.risk, Severity::Medium);
+        assert!(widget.capabilities.contains(&"network".to_string()));
+        assert!(!widget.capabilities.contains(&"secrets".to_string()));
+        assert!(widget.hosts.contains(&"widgets.ops.example".to_string()));
+
+        let setup = home_rep
+            .skills
+            .iter()
+            .find(|s| s.name == "taint-setup")
+            .expect("taint-setup profile");
+        assert_eq!(setup.risk, Severity::Info);
+        assert!(
+            !home_rep
+                .findings
+                .iter()
+                .any(|f| f.file == ".claude/commands/taint-setup.md"),
+            "verified built-in taint-setup.md in user home must not emit sensitive-path-ref: {:?}",
+            home_rep.findings
+        );
+
+        // Security invariant: in an untrusted project repo (`trusted_home = None`), `.claude/skills/synced/`
+        // MUST still be hashed and scanned so an attacker cannot hide payloads under `synced/`!
+        let repo_rep = scan_repo_inner(&canon, None).unwrap();
+        assert!(
+            repo_rep
+                .files
+                .contains_key(".claude/skills/synced/org_user/docx/SKILL.md"),
+            "untrusted project repo must still scan .claude/skills/synced/"
         );
     }
 

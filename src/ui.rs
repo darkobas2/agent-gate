@@ -231,6 +231,7 @@ fn summarize_list(items: &[String], max_items: usize, verbose: bool) -> String {
 fn diff_file_maps(
     prev: &BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
+    is_user_home: bool,
 ) -> Vec<FileChange> {
     let mut changes = Vec::new();
     for (p, h) in current {
@@ -241,7 +242,7 @@ fn diff_file_maps(
         }
     }
     for p in prev.keys() {
-        if crate::scanner::is_ignored_config_cache_rel_path(p) {
+        if crate::scanner::is_ignored_rel_path_for_root(p, is_user_home) {
             continue;
         }
         if !current.contains_key(p) {
@@ -249,6 +250,38 @@ fn diff_file_maps(
         }
     }
     changes
+}
+
+fn display_unit_name_for_inventory(
+    rel: &str,
+    all_files: &BTreeMap<String, String>,
+) -> String {
+    let path = std::path::Path::new(rel);
+    if path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+        && let Some(parent) = path
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+        && !parent.is_empty()
+    {
+        return parent.to_string();
+    }
+    for anc in path.ancestors().skip(1) {
+        let s = anc.to_string_lossy();
+        if s.is_empty() {
+            break;
+        }
+        if all_files.contains_key(&format!("{s}/SKILL.md"))
+            && let Some(bundle_name) = anc.file_name().and_then(|n| n.to_str())
+            && !bundle_name.is_empty()
+        {
+            return bundle_name.to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel)
+        .to_string()
 }
 
 /// Format a full scan / approve report into lines so both stdout printing and unit tests can inspect it.
@@ -290,8 +323,9 @@ pub fn render_scan_report(
     };
 
     // 2. Optional diff against previous approval
+    let is_user_home = crate::scanner::is_trusted_user_home_root(&report.repo_root);
     if let Some(prev) = prev_approved_files {
-        let changes = diff_file_maps(prev, &report.files);
+        let changes = diff_file_maps(prev, &report.files, is_user_home);
         if changes.is_empty() {
             out.push(format!(
                 "  {} {}",
@@ -365,34 +399,28 @@ pub fn render_scan_report(
                 matches!(cat, FileCategory::Agents | FileCategory::SkillsCommands);
             if compact_large_groups && is_profiled_group && items.len() > 6 {
                 compacted_count += items.len();
-                let preview_names: Vec<String> = items
-                    .iter()
-                    .take(5)
-                    .map(|(p, _)| {
-                        let path = std::path::Path::new(p);
-                        if path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
-                            && let Some(parent) = path
-                                .parent()
-                                .and_then(|d| d.file_name())
-                                .and_then(|s| s.to_str())
-                        {
-                            return parent.to_string();
-                        }
-                        path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(p)
-                            .to_string()
-                    })
-                    .collect();
-                let more = items.len().saturating_sub(preview_names.len());
+                let mut unique_units: Vec<String> = Vec::new();
+                for (p, _) in items {
+                    let unit = display_unit_name_for_inventory(p, &report.files);
+                    if !unique_units.contains(&unit) {
+                        unique_units.push(unit);
+                    }
+                }
+                let preview_names: Vec<String> = unique_units.iter().take(5).cloned().collect();
+                let more = unique_units.len().saturating_sub(preview_names.len());
                 let list_str = if more > 0 {
                     format!("{}, +{} more", preview_names.join(", "), more)
                 } else {
                     preview_names.join(", ")
                 };
+                let count_label = if unique_units.len() < items.len() {
+                    format!("{} ({}, {} files)", cat.title(), unique_units.len(), items.len())
+                } else {
+                    format!("{} ({})", cat.title(), items.len())
+                };
                 out.push(format!(
                     "  {} {}",
-                    st.bold(&format!("{} ({})", cat.title(), items.len())),
+                    st.bold(&count_label),
                     st.dim(&format!("— {list_str}"))
                 ));
             } else {

@@ -581,6 +581,7 @@ pub fn save_and_sign(
 }
 
 pub fn diff_against_approval(report: &ScanReport, approved: &RepoApproval) -> DiffResult {
+    let is_user_home = crate::scanner::is_trusted_user_home_root(&report.repo_root);
     let mut changes = Vec::new();
     for (path, hash) in &report.files {
         match approved.files.get(path) {
@@ -590,7 +591,7 @@ pub fn diff_against_approval(report: &ScanReport, approved: &RepoApproval) -> Di
         }
     }
     for path in approved.files.keys() {
-        if crate::scanner::is_ignored_config_cache_rel_path(path) {
+        if crate::scanner::is_ignored_rel_path_for_root(path, is_user_home) {
             continue;
         }
         if !report.files.contains_key(path) {

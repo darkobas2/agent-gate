@@ -947,6 +947,7 @@ fn diff_against_org_files(
     report: &ScanReport,
     org_files: &BTreeMap<String, String>,
 ) -> Vec<FileChange> {
+    let is_user_home = crate::scanner::is_trusted_user_home_root(&report.repo_root);
     let mut changes = Vec::new();
     for (path, hash) in &report.files {
         match org_files.get(path) {
@@ -958,7 +959,7 @@ fn diff_against_org_files(
         }
     }
     for path in org_files.keys() {
-        if crate::scanner::is_ignored_config_cache_rel_path(path) {
+        if crate::scanner::is_ignored_rel_path_for_root(path, is_user_home) {
             continue;
         }
         if !report.files.contains_key(path) {
