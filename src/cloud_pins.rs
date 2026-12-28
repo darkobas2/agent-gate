@@ -108,6 +108,8 @@ pub struct GatePinPushEntry {
     pub kind: String,
     pub name: String,
     pub hash_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<crate::permissions::DeclaredPermissions>,
 }
 
 /// Request body for `POST /api/v1/gate-pins`.
@@ -1326,12 +1328,18 @@ pub fn build_push_request(report: &ScanReport, scope: &str) -> Result<GatePinPus
             bail!("refusing to push non-regular/escaping entry `{path}` (digest `{hash}`)");
         }
         let (kind, name) = classify_gate_file(path);
+        let permissions = report
+            .permissions
+            .get(path)
+            .filter(|p| !p.is_empty())
+            .cloned();
         pins.push(GatePinPushEntry {
             scope: scope.to_string(),
             path: path.clone(),
             kind: kind.to_string(),
             name,
             hash_hex: hash.to_ascii_lowercase(),
+            permissions,
         });
     }
     Ok(GatePinPushRequest { pins })
@@ -1701,7 +1709,11 @@ mod tests {
         fs::create_dir_all(root.join(".claude/skills/deploy")).unwrap();
         fs::write(root.join("CLAUDE.md"), "# Team rules\n").unwrap();
         fs::write(root.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
-        fs::write(root.join(".claude/skills/deploy/SKILL.md"), "# Deploy\n").unwrap();
+        fs::write(
+            root.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\npermissions:\n  scope: skill\n  tools: [kubectl get]\n  destinations: [api.prod.internal]\n---\n# Deploy\n",
+        )
+        .unwrap();
 
         let report = scan_repo(&root).unwrap();
         let req = build_push_request(&report, "github.com/org/repo").unwrap();
@@ -1712,6 +1724,7 @@ mod tests {
                 && p.kind == "instructions"
                 && p.name == "CLAUDE.md"
                 && p.hash_hex.len() == 64
+                && p.permissions.is_none()
         }));
         assert!(req.pins.iter().any(|p| {
             p.scope == "github.com/org/repo"
@@ -1719,6 +1732,7 @@ mod tests {
                 && p.kind == "mcp"
                 && p.name == ".mcp.json"
                 && p.hash_hex.len() == 64
+                && p.permissions.is_none()
         }));
         assert!(req.pins.iter().any(|p| {
             p.scope == "github.com/org/repo"
@@ -1726,6 +1740,11 @@ mod tests {
                 && p.kind == "skill"
                 && p.name == "deploy"
                 && p.hash_hex.len() == 64
+                && p.permissions.as_ref().is_some_and(|perm| {
+                    perm.scope == crate::permissions::GrantScope::Skill
+                        && perm.tools == vec!["kubectl get"]
+                        && perm.destinations == vec!["api.prod.internal"]
+                })
         }));
     }
 

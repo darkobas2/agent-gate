@@ -7,7 +7,7 @@
 Pre-session supply-chain gate for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**). Audits a repository's agent configuration (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, skills, rules) **before** your agent host trusts it.
 
 - **Local by default:** offline static scanner + BLAKE3 hash approval store outside the repo (`~/.config/agent-gate/approved.json`), protected by **GPG**, **SSH (`ssh-keygen -Y`, FIDO2/YubiKey)**, or unsigned TOFU mode.
-- **Org-signed `taintd cloud` pins (`gate-pins:v1`):** automatically verifies Ed25519-signed org skill & repo config catalogs (`~/.config/agent-gate/org-pins.json`, synced by `agent-taint sync`) offline against the pinned `server_pubkey_b64` in `~/.config/agent-taint/cloud.json`, and supports pushing repo approvals via `agent-gate approve --push` or `agent-gate push`.
+- **Org-signed `taintd cloud` pins (`gate-pins:v1`):** automatically verifies Ed25519-signed org skill & repo config catalogs (`~/.config/agent-gate/org-pins.json`, synced by `agent-taint sync`) offline against the pinned `server_pubkey_b64` in `~/.config/agent-taint/cloud.json`, and supports pushing repo approvals (including declared `permissions:` manifests for Cloud UI review and privilege-diffing) via `agent-gate approve --push` or `agent-gate push`.
 - **Experimental Slab backend:** verify against an org's offline-signed Slab policy feed (`--policy-feed <owner>/<topic>`) and record immutable pre-session boot attestations to Slab (`--record --wallet budget.json`).
 
 ## Install
